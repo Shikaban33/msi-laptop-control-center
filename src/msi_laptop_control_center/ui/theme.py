@@ -58,7 +58,9 @@ STYLESHEET = f"""
     font-size: 10pt;
     color: {TEXT};
 }}
-QMainWindow, QWidget#Root, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget {{
+/* The page background is painted by the scroll viewport, not by the page's inner widget: same
+   pixels, but a styled inner widget made every live-widget repaint ~2x more expensive. */
+QMainWindow, QWidget#Root, QStackedWidget, QScrollArea, QScrollArea > QWidget#qt_scrollarea_viewport {{
     background: {BG};
 }}
 QToolTip {{

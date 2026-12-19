@@ -124,3 +124,67 @@ def test_config_validates_fan_memory():
     good = {"cpu": [[50, 40], [70, 60]], "gpu": [[50, 40], [70, 60]]}
     s = config.validate({"last_fan_mode": "advanced", "last_fan_curve": good})
     assert s["last_fan_mode"] == "advanced" and curve_from_json(s["last_fan_curve"]) is not None
+
+
+# ------------------------------------------------------------------ review regressions
+def test_silent_fan_mode_is_never_remembered(app, make_ui):
+    """Balanced + silent fans reads back as the Silent performance mode on this firmware."""
+    h = make_ui()
+    c = h.controller
+    c.set_fan_mode(FanMode.ADVANCED)
+    assert wait(app, lambda: c.settings["last_fan_mode"] == "advanced")
+    c.set_fan_mode(FanMode.SILENT)
+    assert wait(app, lambda: c.state.fan_mode is FanMode.SILENT)
+    assert idle(app, c)
+    assert c.settings["last_fan_mode"] == "advanced"
+
+
+def test_old_silent_fan_memory_does_not_trap_silent_mode(app, make_ui):
+    h = make_ui({"last_fan_mode": "silent"})
+    c = h.controller
+    c.set_shift_mode(ShiftMode.SILENT)
+    assert wait(app, lambda: c.state.shift_mode is ShiftMode.SILENT)
+    c.set_shift_mode(ShiftMode.BALANCED)
+    assert wait(app, lambda: c.state.shift_mode is ShiftMode.BALANCED)
+    assert idle(app, c)
+    app.processEvents()
+    assert c.state.shift_mode is ShiftMode.BALANCED and c.state.fan_mode is FanMode.AUTO
+
+
+def test_fan_restore_survives_other_queued_jobs(app, make_ui):
+    """Leaving Silent while another job is queued (Cooler Boost, a state read) still restores the fans."""
+    h = make_ui()
+    c = h.controller
+    c.set_fan_mode(FanMode.ADVANCED)
+    assert wait(app, lambda: c.settings["last_fan_mode"] == "advanced")
+    c.set_shift_mode(ShiftMode.SILENT)
+    assert wait(app, lambda: c.state.shift_mode is ShiftMode.SILENT)
+    assert idle(app, c)
+    c.set_shift_mode(ShiftMode.PERFORMANCE)
+    c.set_cooler_boost(True)
+    c.refresh_state()
+    assert wait(app, lambda: c.state.shift_mode is ShiftMode.PERFORMANCE and c.state.fan_mode is FanMode.ADVANCED)
+
+
+def test_profile_fan_settings_win_over_restore(app, make_ui):
+    h = make_ui()
+    c = h.controller
+    c.set_fan_mode(FanMode.ADVANCED)
+    assert wait(app, lambda: c.settings["last_fan_mode"] == "advanced")
+    c.set_shift_mode(ShiftMode.PERFORMANCE)
+    c.apply_fan_settings(FanMode.AUTO, None)       # what a profile queues after its mode
+    assert wait(app, lambda: c.state.fan_mode is FanMode.AUTO and not c.busy)
+    app.processEvents()
+    assert c.state.fan_mode is FanMode.AUTO
+    assert c.settings["last_fan_mode"] == "auto"
+
+
+def test_curve_only_write_keeps_remembered_mode(app, make_ui):
+    h = make_ui()
+    c = h.controller
+    assert idle(app, c)
+    curve = _curve(c)
+    c.set_fan_curve(curve)
+    assert idle(app, c)
+    app.processEvents()
+    assert c.settings["last_fan_mode"] == ""

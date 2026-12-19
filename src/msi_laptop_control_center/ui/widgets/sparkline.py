@@ -193,6 +193,31 @@ class LiveGraph(QWidget):
         x0 = right - (n - 1) * dx
         return [x0 + i * dx for i in range(n)], 0, False
 
+    @staticmethod
+    def _runs(arr: list[float], first: int, cuts: list[int]) -> list[tuple[int, int]]:
+        """[start, end) index ranges of NaN-free samples from `first` on; a run also ends before
+        every index in `cuts` (a time gap between that sample and the one before it)."""
+        n = len(arr)
+        if first >= n:
+            return []
+        nans = [i for i in range(first, n) if arr[i] != arr[i]]
+        if not nans and not cuts:
+            return [(first, n)]          # the usual case: one unbroken line
+        # (index, is_nan): a cut ends the run before i and starts a new one at i; a NaN sample is skipped.
+        events = sorted([(i, False) for i in cuts if i < n] + [(i, True) for i in nans])
+        runs: list[tuple[int, int]] = []
+        start = first
+        for i, is_nan in events:
+            if i > start:
+                runs.append((start, i))
+            if is_nan:
+                start = i + 1
+            elif i > start:
+                start = i
+        if start < n:
+            runs.append((start, n))
+        return runs
+
     def paintEvent(self, event: QPaintEvent) -> None:
         hist = self._history()
         data = [hist.series(s.key) for s in self._series]
@@ -214,31 +239,41 @@ class LiveGraph(QWidget):
         # A run also ends at a time gap (app suspended, machine asleep) so no line bridges it.
         y_lo, y_hi, k = self._y_min, self._y_max, plot.height() / span
         no_pen, no_brush = Qt.PenStyle.NoPen, Qt.BrushStyle.NoBrush
-        gap = GAP_S if timed else math.inf
+        # Time gaps are the same for every series: find them once (none on an even-spaced axis).
+        cuts = ([i for i in range(first + 1, len(times)) if times[i] - times[i - 1] > GAP_S]
+                if timed else [])
         p.save()
         p.setClipRect(plot.adjusted(-2, -2, 2, 2))
         for idx, arr in enumerate(data):
-            start = first
-            n = len(arr)
-            while start < n:
-                if arr[start] != arr[start]:  # NaN: gap in the line
-                    start += 1
-                    continue
-                end = start + 1
-                while end < n and arr[end] == arr[end] and not times[end] - times[end - 1] > gap:
-                    end += 1
-                pts = [QPointF(xs[i], bottom - ((y_lo if v < y_lo else y_hi if v > y_hi else v) - y_lo) * k)
-                       for i, v in enumerate(arr[start:end], start)]
+            runs = self._runs(arr, first, cuts)
+            if not runs:
+                continue
+            fill, line = self._fills[idx], self._lines[idx]
+            for start, end in runs:
+                sx = xs[start:end]
+                ys = [bottom - ((y_lo if v < y_lo else y_hi if v > y_hi else v) - y_lo) * k for v in arr[start:end]]
+                m = end - start
+                if m > 2:
+                    # Drop the inner points of flat stretches (integer temps, idle fans): A-B-C on one
+                    # horizontal line draws exactly like A-C, with far fewer vertices to stroke.
+                    keep = [j for j in range(1, m - 1)
+                            if not (ys[j - 1] == ys[j] == ys[j + 1] and sx[j - 1] <= sx[j] <= sx[j + 1])]
+                    if len(keep) < m - 2:
+                        pts = [QPointF(sx[0], ys[0]), *[QPointF(sx[j], ys[j]) for j in keep],
+                               QPointF(sx[-1], ys[-1])]
+                    else:
+                        pts = [QPointF(x, y) for x, y in zip(sx, ys)]
+                else:
+                    pts = [QPointF(x, y) for x, y in zip(sx, ys)]
                 p.setPen(no_pen)
-                p.setBrush(self._fills[idx])
-                p.drawPolygon([*pts, QPointF(pts[-1].x(), bottom), QPointF(pts[0].x(), bottom)])
+                p.setBrush(fill)
+                p.drawPolygon([*pts, QPointF(sx[-1], bottom), QPointF(sx[0], bottom)])
                 p.setBrush(no_brush)
-                p.setPen(self._lines[idx])
-                if len(pts) > 1:
+                p.setPen(line)
+                if m > 1:
                     p.drawPolyline(pts)
                 else:
                     p.drawPoint(pts[0])
-                start = end
         p.restore()
 
         # legend: dot + label + latest value (text in text ink, identity in the dot)

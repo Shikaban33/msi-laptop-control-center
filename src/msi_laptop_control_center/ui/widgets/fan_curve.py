@@ -68,6 +68,9 @@ class FanCurveEditor(QWidget):
         self._unit = "C"
         self._static: QPixmap | None = None
         self._plot = QRectF()
+        # cached curve geometry (step line, fill, point positions), keyed by points + plot geometry
+        self._geom_key: tuple | None = None
+        self._geom: tuple[QPainterPath, QPainterPath, list[QPointF]] | None = None
         # cached paint objects
         self._font = QFont(theme.FONT_FAMILY)
         self._font.setPixelSize(11)
@@ -190,8 +193,9 @@ class FanCurveEditor(QWidget):
 
     def _hit(self, pos: QPointF) -> int | None:
         best, best_d = None, _HIT_PX * _HIT_PX
-        for i, (t, s) in enumerate(self._pts):
-            q = self._map(t, s)
+        if not self._pts:
+            return best
+        for i, q in enumerate(self._curve_geometry()[2]):   # cached point positions (mouse moves are frequent)
             d = (q.x() - pos.x()) ** 2 + (q.y() - pos.y()) ** 2
             if d <= best_d:
                 best, best_d = i, d
@@ -261,6 +265,32 @@ class FanCurveEditor(QWidget):
         p.end()
         return px
 
+    def _curve_geometry(self) -> tuple[QPainterPath, QPainterPath, list[QPointF]]:
+        """Step line, its fill and the point positions; rebuilt only when points or plot geometry change
+        (live-marker/hover/focus repaints reuse them)."""
+        pts = self._pts
+        r = self._plot
+        key = (tuple(map(tuple, pts)), r.left(), r.top(), r.width(), r.height(),
+               self._t_min, self._t_max, self._max_pct)
+        if key != self._geom_key or self._geom is None:
+            positions = [self._map(t, s) for t, s in pts]
+            # step path (EC semantics)
+            line = QPainterPath()
+            line.moveTo(self._map(self._t_min, pts[0][1]))
+            for i, q in enumerate(positions):
+                if i > 0:
+                    prev_y = self._map(pts[i][0], pts[i - 1][1]).y()
+                    line.lineTo(q.x(), prev_y)
+                line.lineTo(q)
+            line.lineTo(self._map(self._t_max, pts[-1][1]))
+            fill = QPainterPath(line)
+            fill.lineTo(r.right(), r.bottom())
+            fill.lineTo(r.left(), r.bottom())
+            fill.closeSubpath()
+            self._geom = (line, fill, positions)
+            self._geom_key = key
+        return self._geom
+
     # ------------------------------------------------------------------ painting
     def paintEvent(self, event: QPaintEvent) -> None:
         self._ensure_static()
@@ -269,22 +299,9 @@ class FanCurveEditor(QWidget):
         p.drawPixmap(0, 0, self._static)
         r = self._plot
         pts = self._pts
+        positions: list[QPointF] = []
         if pts:
-            # step path (EC semantics)
-            line = QPainterPath()
-            first = self._map(self._t_min, pts[0][1])
-            line.moveTo(first)
-            for i, (t, s) in enumerate(pts):
-                q = self._map(t, s)
-                if i > 0:
-                    prev_y = self._map(t, pts[i - 1][1]).y()
-                    line.lineTo(q.x(), prev_y)
-                line.lineTo(q)
-            line.lineTo(self._map(self._t_max, pts[-1][1]))
-            fill = QPainterPath(line)
-            fill.lineTo(r.right(), r.bottom())
-            fill.lineTo(r.left(), r.bottom())
-            fill.closeSubpath()
+            line, fill, positions = self._curve_geometry()
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(self._fill)
             p.drawPath(fill)
@@ -313,20 +330,20 @@ class FanCurveEditor(QWidget):
 
         # points
         active = self._drag if self._drag is not None else self._selected
-        for i, (t, s) in enumerate(pts):
-            q = self._map(t, s)
+        focused = self.hasFocus()
+        p.setBrush(self._pt_brush if self._editable else self._disabled_brush)
+        for i, q in enumerate(positions):
             big = i == active or i == self._hover
-            p.setPen(self._sel_ring if i == active and self.hasFocus() or i == self._drag else self._pt_ring)
-            p.setBrush(self._pt_brush if self._editable else self._disabled_brush)
+            p.setPen(self._sel_ring if i == active and focused or i == self._drag else self._pt_ring)
             rad = 7.5 if big else 5.5
             p.drawEllipse(q, rad, rad)
 
         show = self._drag if self._drag is not None else self._hover
-        if show is None and self.hasFocus():
+        if show is None and focused:
             show = self._selected
         if show is not None and show < len(pts):
             t, s = pts[show]
-            q = self._map(t, s)
+            q = positions[show]
             text = f"{fmt.temp(t, self._unit)} · {s}%"
             p.setFont(self._bold)
             w = self._bold_fm.horizontalAdvance(text) + 14

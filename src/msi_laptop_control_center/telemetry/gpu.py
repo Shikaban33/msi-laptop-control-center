@@ -15,7 +15,7 @@ Design
        (`CM_Get_DevNode_PropertyW(DEVPKEY_Device_PowerData)`), which reads PnP bookkeeping and sends
        no request to the device; if it is D1..D3 we do not touch NVML at all;
     2. defer `nvmlInit` and device-handle acquisition until the dGPU is first seen awake;
-    3. when the dGPU is awake but idle (0 % utilisation for N polls), back off to a slow poll
+    3. when the dGPU is awake but idle (<= 3 % utilisation for N polls), back off to a slow poll
        interval and release NVML (`nvmlShutdown`), so our own polling does not hold it in D0
        and the driver's idle timer can power it down.
   `GpuPolicy.ALWAYS` polls every tick (desktop-like behaviour); `GpuPolicy.OFF` never loads NVML.
@@ -30,7 +30,6 @@ import enum
 import logging
 import os
 import time
-import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -229,7 +228,9 @@ class NvmlLib:
 _DISPLAY_CLASS_GUID = "{4d36e968-e325-11ce-bfc1-08002be10318}"
 _CM_GETIDLIST_FILTER_PRESENT = 0x100
 _CM_GETIDLIST_FILTER_CLASS = 0x200
-_DEVPKEY_POWERDATA_FMTID = uuid.UUID("a45c254e-df1c-4efd-8020-67d146a850e0")
+# DEVPKEY_Device_PowerData fmtid {a45c254e-df1c-4efd-8020-67d146a850e0} in GUID (bytes_le) layout; kept as a
+# literal so this module does not need to import `uuid`.
+_DEVPKEY_POWERDATA_FMTID_LE = bytes.fromhex("4e255ca41cdffd4e802067d146a850e0")
 _DEVPKEY_POWERDATA_PID = 32
 _POWER_DEVICE_D0 = 1
 
@@ -249,10 +250,12 @@ class PnpPowerProbe:
         self._devinst = ctypes.c_ulong(0)
         self._failed = os.name != "nt"
         self._key = _DEVPROPKEY()
-        ctypes.memmove(self._key.fmtid, _DEVPKEY_POWERDATA_FMTID.bytes_le, 16)
+        ctypes.memmove(self._key.fmtid, _DEVPKEY_POWERDATA_FMTID_LE, 16)
         self._key.pid = _DEVPKEY_POWERDATA_PID
         self._ptype = ctypes.c_ulong(0)
         self._buf = (ctypes.c_ubyte * 64)()
+        # CM_POWER_DATA.PD_MostRecentPowerState: little-endian DWORD at offset 4, read in place (no copy)
+        self._state = ctypes.c_uint32.from_buffer(self._buf, 4)
         self._size = ctypes.c_ulong(0)
         self._misses = 0  # consecutive failed queries; give up after a few (setup enumerates devices)
 
@@ -290,7 +293,7 @@ class PnpPowerProbe:
                     self._failed = True  # do not re-enumerate display devices on every tick forever
                 return None
             self._misses = 0
-            state = int.from_bytes(bytes(self._buf[4:8]), "little")  # CM_POWER_DATA.PD_MostRecentPowerState
+            state = self._state.value  # CM_POWER_DATA.PD_MostRecentPowerState
             return None if state == 0 else state == _POWER_DEVICE_D0
         except (OSError, AttributeError) as exc:
             log.info("PnP power probe unavailable: %r", exc)
@@ -315,6 +318,7 @@ class GpuMonitor:
         static_period_s: float = 30.0,
         release_when_idle: bool = True,
         poll_when_unknown: bool = False,
+        idle_usage_pct: float = 3.0,  # the awake dGPU idles at ~2 %, not 0 %
     ) -> None:
         self.policy = policy
         self.poll_when_unknown = poll_when_unknown
@@ -327,6 +331,7 @@ class GpuMonitor:
         self.unknown_interval_s = unknown_interval_s
         self.static_period_s = static_period_s
         self.release_when_idle = release_when_idle
+        self.idle_usage_pct = idle_usage_pct
         self._idle_streak = 0
         self._last_poll: float | None = None
         self._last: GpuStats = GpuStats()
@@ -382,7 +387,8 @@ class GpuMonitor:
         self._last = stats
         self._last_poll = now
         if policy is GpuPolicy.WHEN_ACTIVE:
-            self._idle_streak = self._idle_streak + 1 if not stats.usage_pct else 0
+            idle = stats.usage_pct is None or stats.usage_pct <= self.idle_usage_pct
+            self._idle_streak = self._idle_streak + 1 if idle else 0
             if self.release_when_idle and self._idle_streak >= self.idle_polls_before_backoff:
                 self._nvml.shutdown()  # let the driver power the dGPU down; re-init on next poll
         return stats

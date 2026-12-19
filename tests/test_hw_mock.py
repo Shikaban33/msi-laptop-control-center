@@ -70,7 +70,8 @@ def test_performance_runs_hotter_than_eco():
 
 
 def test_cooler_boost_maxes_fans_and_cools(mock):
-    mock.set_load(1.0)
+    # Moderate load: at full load the real factory curve already runs the fans at 100 %.
+    mock.set_load(0.5)
     mock.set_shift_mode(ShiftMode.PERFORMANCE)
     for _ in range(12):
         hot = mock.advance(10)

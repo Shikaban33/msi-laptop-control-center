@@ -115,12 +115,19 @@ def _same_type(value: Any, default: Any) -> bool:
     return isinstance(value, type(default))
 
 
-def validate(raw: Any) -> dict[str, Any]:
-    """Merge `raw` over the defaults, keeping only known keys with valid values."""
+def validate(raw: Any, dropped: list[str] | None = None) -> dict[str, Any]:
+    """Merge `raw` over the defaults, keeping only known keys with valid values.
+
+    The settings of the old "profiles" feature are removed first, with one info line and no "unknown key"
+    warnings (`presets.drop_legacy_profiles`); the removed keys are appended to `dropped` when given."""
     settings = default_settings()
     if not isinstance(raw, dict):
         log.warning("settings: expected a JSON object, got %s; using defaults", type(raw).__name__)
         return settings
+    from .presets import drop_legacy_profiles, is_valid_key, sanitize_custom_presets
+    raw, removed = drop_legacy_profiles(raw)
+    if dropped is not None:
+        dropped.extend(removed)
     for key, value in raw.items():
         if key not in settings:
             log.warning("settings: dropping unknown key %r", key)
@@ -132,27 +139,33 @@ def validate(raw: Any) -> dict[str, Any]:
         if check is not None and not check(value):
             log.warning("settings: dropping out-of-range %r=%r", key, value)
             continue
-        if key == "profiles":
-            from .profiles import sanitize_profiles
-            value = sanitize_profiles(value)
+        if key == "custom_presets":
+            value = sanitize_custom_presets(value)
         if key == "cpu_tuning_backup":
             from .cputune import sanitize_backup
             clean = sanitize_backup(value)
             if clean != value:
                 log.warning("settings: dropped invalid entries from cpu_tuning_backup")
             value = clean
+        if key == "overlay":
+            from .ui.overlay_config import sanitize_overlay
+            clean = sanitize_overlay(value)
+            if clean != value:
+                log.warning("settings: replaced invalid entries in overlay with defaults")
+            value = clean
         settings[key] = value
-    for key in ("auto_profile_ac", "auto_profile_battery"):
-        if settings[key] and settings[key] not in settings["profiles"]:
-            log.warning("settings: %s refers to unknown profile %r; cleared", key, settings[key])
+    for key in ("auto_preset_ac", "auto_preset_battery", "active_preset"):
+        if not is_valid_key(settings[key], settings["custom_presets"]):
+            log.warning("settings: %s refers to unknown preset %r; cleared", key, settings[key])
             settings[key] = ""
     return settings
 
 
 # --- file IO ---------------------------------------------------------------------------------------
 
-def load(path: Path | None = None) -> dict[str, Any]:
-    """Read and validate the settings file. Never raises for file content problems."""
+def load(path: Path | None = None, dropped: list[str] | None = None) -> dict[str, Any]:
+    """Read and validate the settings file. Never raises for file content problems. `dropped`: see
+    `validate`."""
     path = path or settings_path()
     try:
         data = path.read_bytes()
@@ -176,7 +189,7 @@ def load(path: Path | None = None) -> dict[str, Any]:
         except OSError as e2:
             log.error("settings: could not back up corrupted file: %s", e2)
         return default_settings()
-    return validate(raw)
+    return validate(raw, dropped)
 
 
 def save(settings: dict[str, Any], path: Path | None = None) -> None:
@@ -221,10 +234,19 @@ class SettingsStore:
         self._pending: dict[str, Any] | None = None
         self._timer: Any = None
         self.writes = 0
+        #: Old "profiles" settings keys removed by the last `load` (the file is rewritten without them).
+        self.dropped_legacy: list[str] = []
 
     def load(self) -> dict[str, Any]:
-        self.settings = load(self.path)
+        dropped: list[str] = []
+        self.settings = load(self.path, dropped)
         self._saved = json.loads(json.dumps(self.settings))
+        self.dropped_legacy = dropped
+        if dropped:
+            # Write the cleaned settings right away, so the old keys are gone for good.
+            self._saved = None
+            self._pending = dict(self.settings)
+            self.flush()
         return dict(self.settings)
 
     def schedule(self, settings: dict[str, Any]) -> None:

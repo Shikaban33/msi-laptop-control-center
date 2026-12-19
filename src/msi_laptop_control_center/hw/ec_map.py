@@ -24,17 +24,18 @@ Sources (all addresses below come from at least one of these):
 [I848]   MControlSuite/msi-ec issue #848 (fan curve block, 0x71/0x89 realtime duty, fan modes).
          https://github.com/MControlSuite/msi-ec/issues/848
 
-VERIFICATION STATUS (nobody has run this code on a Katana 15 B13VGK yet):
+VERIFICATION STATUS (EC reads checked on a Katana 15 B13VGK with tools/ec_dump.py; curve writes not yet):
 - From msi-ec CONF_G2_1 (community-tested on that firmware group, highest confidence):
   shift mode 0xD2, fan mode 0xD4 (auto/silent/advanced), cooler boost 0x98 bit 7, charge
   control 0xD7, webcam 0x2E bit 1, fn/win 0xE8 bit 4 (inverted), super battery 0xEB mask 0x0F,
   realtime temps 0x68/0x80 and duty 0x71/0x89.
-- READ-VERIFIED on a real 1585EMS1.111 dump (AUTO mode): the fan curve block layout (up thresholds,
-  speeds, down thresholds = up - 3, for both fans) and the factory curve. Writing a curve and its
-  effect in ADVANCED mode are not verified yet, so curve writes stay behind experimental_curve_writes.
-  Cooler Boost on/off dumps also confirmed 0x98 bit 7 and the RPM pairs 0xC8/0xCA (off: ~2400/2700
-  rpm at 50 % duty; on: ~7600/6000 rpm while the duty registers keep showing the curve value).
-- UNVERIFIED for 1585EMS1: writing the fan curve addresses (from the 1583EMS1 YAMDCC config), the meaning of fn/win "swapped", and BALANCED = 0xC1 + fan auto (GhostDeck
+- READ-VERIFIED with tools/ec_dump.py on a real 1585EMS1.111: the curve block addresses (up
+  thresholds 0x6A/0x82, speeds 0x72/0x8A, hysteresis 0x7A/0x92), the factory table (one table for
+  all performance modes; the hysteresis registers hold step sizes, not temperatures), Cooler Boost
+  0x98 bit 7 and the RPM pairs 0xC8/0xCA. Below 55 C the factory table runs both fans at 20 %,
+  which stops them completely in Eco (0 rpm) and gives ~1600-1950 rpm in the other modes.
+- UNVERIFIED for 1585EMS1: writing the fan curve addresses (from the 1583EMS1 YAMDCC config),
+  the meaning of fn/win "swapped", and BALANCED = 0xC1 + fan auto (GhostDeck
   measured it on a different board). Everything unverified is listed in `EcMap.unverified`.
 """
 from __future__ import annotations
@@ -83,7 +84,8 @@ class CurveRegs:
     `speed_addrs` has one entry per curve point. `temp_addrs` holds the *up* thresholds of
     points 1..n-1 (point 0 is the speed below the first threshold, so it has no temperature
     register and is reported as 0 C). `down_temp_addrs` (optional) are the hysteresis
-    thresholds, written as up - `hysteresis_c`.
+    registers: on EC 1585EMS1 they hold step sizes in C (factory 8/3/3/3/3/3), NOT absolute
+    temperatures. They are backed up and restored with the curve but never written.
     """
     speed_addrs: tuple[int, ...]
     temp_addrs: tuple[int, ...]
@@ -166,13 +168,13 @@ def _curve(points: list[tuple[int, int]]) -> tuple[FanCurvePoint, ...]:
     return tuple(FanCurvePoint(t, s) for t, s in points)
 
 
-# Factory (AUTO) curve of the Katana 15 B13V. Earlier this was the Katana GF66 12UG curve from [YAMDCC].
 KATANA_FACTORY_CURVE = FanCurve(
-    # Read from a real Katana 15 B13VGK (EC 1585EMS1.111) in AUTO fan mode with tools/ec_dump.py:
-    # up thresholds 0x6A..0x6F / 0x82..0x87, speeds 0x72..0x78 / 0x8A..0x90 (down thresholds = up - 3).
-    # Both fans use the same table.
-    cpu=_curve([(0, 40), (50, 50), (58, 60), (66, 70), (74, 80), (82, 90), (90, 100)]),
-    gpu=_curve([(0, 40), (50, 50), (58, 60), (66, 70), (74, 80), (82, 90), (90, 100)]),
+    # Real factory table of a Katana 15 B13VGK (EC 1585EMS1.111), identical in Eco, Silent, Balanced
+    # and Performance (tools/ec_dump.py, 4 per-mode dumps). The firmware stores 113 (CPU) / 150 (GPU)
+    # at point 5 and 85 at point 6; values > 100 appear to mean "full speed" and point 6 looks
+    # unused, so both are shown here as 100 to stay within the safety rules.
+    cpu=_curve([(0, 20), (55, 56), (64, 73), (73, 86), (76, 92), (82, 100), (88, 100)]),
+    gpu=_curve([(0, 20), (55, 56), (61, 71), (67, 81), (73, 88), (79, 100), (83, 100)]),
 )
 
 KATANA_15_B13V = EcMap(

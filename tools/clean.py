@@ -1,10 +1,12 @@
-"""`make clean`: remove build output and caches (portable replacement for rm -rf)."""
+"""`make clean`: remove temporary build files and caches (portable replacement for rm -rf).
+
+Finished builds in dist/ are kept; `make clean-builds` (``--builds``) deletes them too."""
 import shutil
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = ["build", "dist", ".pytest_cache", ".ruff_cache"]
+TARGETS = ["build", ".pytest_cache", ".ruff_cache"] + (["dist"] if "--builds" in sys.argv[1:] else [])
 
 for name in TARGETS:
     shutil.rmtree(ROOT / name, ignore_errors=True)

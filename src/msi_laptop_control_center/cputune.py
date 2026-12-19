@@ -215,8 +215,21 @@ def _normalize_writes(values: Mapping[str, int | tuple[int, int] | list[int]]) -
     return out
 
 
-def sanitize_backup(raw: Any) -> dict[str, list[int]]:
-    """Keep only well-formed ``{alias: [ac, dc]}`` entries (settings file content is untrusted)."""
+#: Saved original values per power plan: {scheme GUID (lower case): {alias: [ac, dc]}}
+Backup = dict[str, dict[str, list[int]]]
+
+
+def normalize_scheme(scheme: Any) -> str | None:
+    """Canonical (lower case, hyphenated) form of a power scheme GUID string, None if it is not one."""
+    if not isinstance(scheme, str):
+        return None
+    try:
+        return str(uuid.UUID(scheme))
+    except ValueError:
+        return None
+
+
+def _sanitize_entry(raw: Any) -> dict[str, list[int]]:
     if not isinstance(raw, dict):
         return {}
     out: dict[str, list[int]] = {}
@@ -230,28 +243,61 @@ def sanitize_backup(raw: Any) -> dict[str, list[int]]:
     return out
 
 
+def sanitize_backup(raw: Any) -> Backup:
+    """Keep only well-formed ``{scheme_guid: {alias: [ac, dc]}}`` entries (settings content is untrusted).
+
+    The old flat ``{alias: [ac, dc]}`` format did not record which power plan it came from, so it cannot be
+    restored safely: it is dropped (with a log line)."""
+    if not isinstance(raw, dict):
+        return {}
+    out: Backup = {}
+    legacy = False
+    for scheme, entry in raw.items():
+        if scheme in SETTINGS:
+            legacy = True
+            continue
+        key = normalize_scheme(scheme)
+        clean = _sanitize_entry(entry)
+        if key is not None and clean:
+            out[key] = clean
+    if legacy:
+        log.warning("cpu_tuning_backup: dropped an old-format backup that is not tied to a power plan")
+    return out
+
+
 class ProcessorTuning(ABC):
-    """Processor settings of the active power plan. Fast local calls; they run on the GUI thread."""
+    """Processor settings of a power plan (the active one by default). Fast local calls; they run on the
+    GUI thread. Callers that read and then write capture `active_scheme()` once and pass it to both calls,
+    so a plan switch in between cannot redirect the writes to another plan."""
 
     name: str = "abstract"
 
     @abstractmethod
-    def read(self) -> Values:
-        """Current (AC, DC) values of the settings present on this system."""
+    def active_scheme(self) -> str:
+        """GUID (lower case) of the active power plan. Raises CpuTuningError."""
 
     @abstractmethod
-    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]]) -> None:
-        """Write the values (int = both AC and DC) and re-apply the active plan. Settings that are not
-        present are skipped. Raises CpuTuningError."""
+    def read(self, scheme: str | None = None) -> Values:
+        """Current (AC, DC) values of the settings present on this system, of `scheme` (default: the
+        active plan)."""
+
+    @abstractmethod
+    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]], scheme: str | None = None) -> None:
+        """Write the values (int = both AC and DC) to `scheme` (default: the active plan) and re-apply it
+        if it is (still) the active plan. Settings that are not present are skipped. Raises CpuTuningError."""
+
+
+MOCK_SCHEME = "381b4222-f694-41f0-9685-ff5bb260df2e"   # "Balanced"
 
 
 class MockProcessorTuning(ProcessorTuning):
-    """In-memory settings, initialised like the target laptop (E-cores capped at 30 %)."""
+    """In-memory settings per plan, initialised like the target laptop (E-cores capped at 30 %)."""
 
     name = "mock"
 
-    def __init__(self, values: Values | None = None) -> None:
-        self.values: Values = dict(values) if values is not None else {
+    def __init__(self, values: Values | None = None, scheme: str = MOCK_SCHEME) -> None:
+        self.active = scheme
+        self.schemes: dict[str, Values] = {scheme: dict(values) if values is not None else {
             "PERFBOOSTMODE": (2, 2),
             "PROCTHROTTLEMAX": (30, 30),
             "PROCTHROTTLEMAX1": (100, 100),
@@ -259,16 +305,30 @@ class MockProcessorTuning(ProcessorTuning):
             "PERFEPP1": (45, 60),
             "SCHEDPOLICY": (5, 5),
             "SHORTSCHEDPOLICY": (5, 5),
-        }
+        }}
         self.write_calls: list[Values] = []
 
-    def read(self) -> Values:
-        return dict(self.values)
+    @property
+    def values(self) -> Values:
+        """Settings of the active plan."""
+        return self.schemes[self.active]
 
-    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]]) -> None:
-        w = {k: v for k, v in _normalize_writes(values).items() if k in self.values}
+    def switch(self, scheme: str, values: Values | None = None) -> None:
+        """Activate another plan (new plans start as a copy of the current values unless given)."""
+        self.schemes.setdefault(scheme, dict(values) if values is not None else dict(self.values))
+        self.active = scheme
+
+    def active_scheme(self) -> str:
+        return self.active
+
+    def read(self, scheme: str | None = None) -> Values:
+        return dict(self.schemes[scheme or self.active])
+
+    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]], scheme: str | None = None) -> None:
+        target = self.schemes[scheme or self.active]
+        w = {k: v for k, v in _normalize_writes(values).items() if k in target}
         self.write_calls.append(w)
-        self.values.update(w)
+        target.update(w)
 
 
 # ---------------------------------------------------------------------------------------- Windows
@@ -303,28 +363,32 @@ class WindowsProcessorTuning(ProcessorTuning):
         self._ct.memmove(self._ct.byref(g), uuid.UUID(guid).bytes_le, 16)
         return g
 
-    def _active_scheme(self) -> Any:
+    def active_scheme(self) -> str:
         ct = self._ct
         ptr = ct.POINTER(self._GUID)()
         rc = self._pp.PowerGetActiveScheme(None, ct.byref(ptr))
         if rc != ERROR_SUCCESS or not ptr:
             raise CpuTuningError(_error_text("PowerGetActiveScheme", rc))
         try:
-            g = self._GUID()
-            ct.memmove(ct.byref(g), ct.byref(ptr.contents), 16)
-            return g
+            return str(uuid.UUID(bytes_le=ct.string_at(ct.byref(ptr.contents), 16)))
         finally:
             self._k32.LocalFree(ptr)
 
-    def read(self) -> Values:
+    def _scheme_guid(self, scheme: str | None) -> tuple[str, Any]:
+        name = normalize_scheme(scheme if scheme is not None else self.active_scheme())
+        if name is None:
+            raise CpuTuningError(f"invalid power scheme {scheme!r}")
+        return name, self._to_guid(name)
+
+    def read(self, scheme: str | None = None) -> Values:
         ct = self._ct
-        scheme = self._active_scheme()
+        _name, scheme_g = self._scheme_guid(scheme)
         out: Values = {}
         for key, sg in self._guids.items():
             ac, dc = ct.c_ulong(0), ct.c_ulong(0)
-            rc1 = self._pp.PowerReadACValueIndex(None, ct.byref(scheme), ct.byref(self._sub), ct.byref(sg),
+            rc1 = self._pp.PowerReadACValueIndex(None, ct.byref(scheme_g), ct.byref(self._sub), ct.byref(sg),
                                                  ct.byref(ac))
-            rc2 = self._pp.PowerReadDCValueIndex(None, ct.byref(scheme), ct.byref(self._sub), ct.byref(sg),
+            rc2 = self._pp.PowerReadDCValueIndex(None, ct.byref(scheme_g), ct.byref(self._sub), ct.byref(sg),
                                                  ct.byref(dc))
             if rc1 == ERROR_FILE_NOT_FOUND or rc2 == ERROR_FILE_NOT_FOUND:
                 continue   # setting not present on this system
@@ -333,28 +397,52 @@ class WindowsProcessorTuning(ProcessorTuning):
             out[key] = (int(ac.value), int(dc.value))
         return out
 
-    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]]) -> None:
+    def write(self, values: Mapping[str, int | tuple[int, int] | list[int]], scheme: str | None = None) -> None:
         ct = self._ct
         writes = _normalize_writes(values)
-        present = self.read()
-        scheme = self._active_scheme()
-        for key, (ac, dc) in writes.items():
-            if key not in present:
-                log.info("processor setting %s not present; skipped", key)
-                continue
-            sg = self._guids[key]
-            rc = self._pp.PowerWriteACValueIndex(None, ct.byref(scheme), ct.byref(self._sub), ct.byref(sg),
-                                                 ct.c_ulong(ac))
-            if rc != ERROR_SUCCESS:
-                raise CpuTuningError(_error_text(f"writing {key} (charger)", rc))
-            rc = self._pp.PowerWriteDCValueIndex(None, ct.byref(scheme), ct.byref(self._sub), ct.byref(sg),
-                                                 ct.c_ulong(dc))
-            if rc != ERROR_SUCCESS:
-                raise CpuTuningError(_error_text(f"writing {key} (battery)", rc))
-        rc = self._pp.PowerSetActiveScheme(None, ct.byref(scheme))   # re-apply so the changes take effect
+        name, scheme_g = self._scheme_guid(scheme)      # captured once: every write goes to this plan
+        present = self.read(name)
+        written = False
+        error: CpuTuningError | None = None
+        try:
+            for key, (ac, dc) in writes.items():
+                if key not in present:
+                    log.info("processor setting %s not present; skipped", key)
+                    continue
+                sg = self._guids[key]
+                rc = self._pp.PowerWriteACValueIndex(None, ct.byref(scheme_g), ct.byref(self._sub), ct.byref(sg),
+                                                     ct.c_ulong(ac))
+                if rc != ERROR_SUCCESS:
+                    raise CpuTuningError(_error_text(f"writing {key} (charger)", rc))
+                written = True
+                rc = self._pp.PowerWriteDCValueIndex(None, ct.byref(scheme_g), ct.byref(self._sub), ct.byref(sg),
+                                                     ct.c_ulong(dc))
+                if rc != ERROR_SUCCESS:
+                    raise CpuTuningError(_error_text(f"writing {key} (battery)", rc))
+        except CpuTuningError as e:
+            error = e
+        finally:
+            # Re-apply even after a partial failure, so the values already stored are the ones in effect.
+            if written:
+                try:
+                    self._reapply(name, scheme_g)
+                except CpuTuningError as e:
+                    if error is None:
+                        raise
+                    log.warning("re-applying the power plan after a failed write also failed: %s", e)
+        if error is not None:
+            raise error
+        log.info("processor power settings written to %s: %s", name, writes)
+
+    def _reapply(self, name: str, scheme_g: Any) -> None:
+        """PowerSetActiveScheme so the changes take effect, but only if `name` is still the active plan
+        (otherwise the stored values take effect when that plan is next activated)."""
+        if self.active_scheme() != name:
+            log.info("power plan %s is no longer active; its processor settings apply when it is", name)
+            return
+        rc = self._pp.PowerSetActiveScheme(None, self._ct.byref(scheme_g))
         if rc != ERROR_SUCCESS:
             raise CpuTuningError(_error_text("PowerSetActiveScheme", rc))
-        log.info("processor power settings written: %s", writes)
 
 
 def create_cpu_tuning(backend_name: str) -> ProcessorTuning | None:
@@ -443,8 +531,11 @@ def matching_preset(values: Mapping[str, tuple[int, int]], hybrid: bool) -> str 
 
 
 def e_core_cap(values: Mapping[str, tuple[int, int]], topology: CpuTopology | None) -> int | None:
-    """Lowest E-core max state (%) if it is below 100 on a hybrid CPU, else None."""
+    """Lowest E-core max state (%) when the E-cores are capped harder than the P-cores on a hybrid
+    CPU, else None. That case pushes work onto the hotter P-cores; a lower P-core cap with a milder
+    E-core cap (the Eco/Normal presets) is fine."""
     if topology is None or not topology.hybrid or "PROCTHROTTLEMAX" not in values:
         return None
     low = min(values["PROCTHROTTLEMAX"])
-    return low if low < 100 else None
+    p_low = min(values["PROCTHROTTLEMAX1"]) if "PROCTHROTTLEMAX1" in values else 100
+    return low if low < 100 and low < p_low else None

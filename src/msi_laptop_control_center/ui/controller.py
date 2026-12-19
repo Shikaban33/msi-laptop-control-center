@@ -21,8 +21,10 @@ from ..cputune import CpuTopology, CpuTuningError, ProcessorTuning, sanitize_bac
 from ..hw import ec_map, safety
 from ..hw.base import Backend, BackendError, Capabilities, FanCurve, FanCurvePoint, FanMode, HwState, ShiftMode
 from ..powerplan import PowerPlan, PowerPlanError, PowerPlans
+from ..presets import drop_legacy_profiles, is_valid_key, sanitize_custom_presets
 from ..telemetry import Collector, GpuPolicy, History, Snapshot
 from ..telemetry.poller import HIDDEN_INTERVAL_MS, TelemetryPoller
+from .overlay_config import default_overlay, sanitize_overlay
 
 log = logging.getLogger(__name__)
 
@@ -51,11 +53,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "last_fan_mode": "",
     "last_fan_curve": {},            # {"cpu": [[temp_c, pct], ...], "gpu": [...]}
     "restore_fan_settings": True,
-    # User profiles (see msi_laptop_control_center.profiles): name -> profile dict. Auto-switch targets
-    # are profile names ("" = off) applied on an AC/battery change, only while writes are enabled.
-    "profiles": {},
-    "auto_profile_ac": "",
-    "auto_profile_battery": "",
+    # Always-on-top stats overlay (see ui.overlay / ui.overlay_config): one dict, sanitised as a whole.
+    "overlay": default_overlay(),
+    # Custom presets (see msi_laptop_control_center.presets): name -> preset dict, addressed by the key
+    # "custom:<name>". Auto-switch targets are preset keys ("" = off) applied on an AC/battery change,
+    # only while hardware writes are enabled.
+    "custom_presets": {},
+    "auto_preset_ac": "",
+    "auto_preset_battery": "",
+    # Key of the last applied preset, built-in or "custom:<name>" ("" = none).
+    "active_preset": "",
     # Original processor power settings ({alias: [ac, dc]}) saved before the first change made by the
     # Processor tuning card; "Restore original" writes them back and clears this.
     "cpu_tuning_backup": {},
@@ -65,6 +72,7 @@ CollectorFactory = Callable[[Backend, GpuPolicy], Collector]
 
 
 def _sanitize(settings: dict[str, Any]) -> dict[str, Any]:
+    settings, _dropped = drop_legacy_profiles(settings)   # old "profiles" settings are discarded
     s = dict(DEFAULT_SETTINGS)
     s.update({k: v for k, v in settings.items()})
     try:
@@ -84,12 +92,12 @@ def _sanitize(settings: dict[str, Any]) -> dict[str, Any]:
     for key in ("start_minimized", "minimize_to_tray", "hw_writes_enabled", "experimental_curve_writes",
                 "tray_hint_shown", "restore_shift_mode", "restore_fan_settings"):
         s[key] = bool(s[key])
-    if not isinstance(s["profiles"], dict):
-        s["profiles"] = {}
-    for key in ("auto_profile_ac", "auto_profile_battery"):
-        if not isinstance(s[key], str) or s[key] not in s["profiles"]:
+    s["custom_presets"] = sanitize_custom_presets(s["custom_presets"])
+    for key in ("auto_preset_ac", "auto_preset_battery", "active_preset"):
+        if not is_valid_key(s[key], s["custom_presets"]):
             s[key] = ""
     s["cpu_tuning_backup"] = sanitize_backup(s["cpu_tuning_backup"])
+    s["overlay"] = sanitize_overlay(s["overlay"])
     return s
 
 
@@ -97,6 +105,7 @@ class Controller(QObject):
     snapshot = Signal(object)            # telemetry.Snapshot (GUI thread)
     state_changed = Signal(object)       # hw.base.HwState
     error = Signal(str)                  # human readable, shown as a toast
+    info = Signal(str)                   # human readable confirmation (e.g. a preset summary), info toast
     write_finished = Signal(str, bool)   # (operation, ok)
     busy_changed = Signal(bool)
     writable_changed = Signal(bool)
@@ -104,6 +113,8 @@ class Controller(QObject):
     history_reset = Signal()
     #: (plans: tuple[PowerPlan, ...], active guid | None) after a refresh or a switch
     power_plans_changed = Signal(object, object)
+    #: Windows 11 power mode overlay GUID (str | None) after a refresh or a switch
+    power_overlay_changed = Signal(object)
     #: processor tuning values ({alias: (ac, dc)}) after a refresh, apply or restore
     cpu_tuning_changed = Signal(object)
 
@@ -138,23 +149,29 @@ class Controller(QObject):
         self._state = HwState()
         self._state_loaded = False
         self._restore_checked = False
+        self._fan_restore_due = False   # re-apply remembered fan settings once the job queue drains
         self._initial_curve: FanCurve | None = None
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)          # serialises all backend calls from the UI
         self._pending = 0
         self._poller: Any = None
         self._visible = True
+        self._overlay_visible = False   # the stats overlay also needs full-rate telemetry
         self._shut_down = False
-        #: Optional `profiles.ProfileManager`, attached by the app layer (pages show a card if set).
-        self.profiles: Any = None
+        #: Optional `presets.PresetManager` (AC/battery auto-switch), attached by the app layer.
+        self.presets: Any = None
         #: Optional `autostart.Autostart`, attached by the app layer for the real backend only.
         self.autostart: Any = None
+        #: Optional `ui.overlay.OverlayManager` (stats overlay), attached by `ui.build`.
+        self.overlay: Any = None
         self._power_plans = power_plans
         self._plans: tuple[PowerPlan, ...] = ()
         self._active_plan: str | None = None
+        self._power_overlay: str | None = None
         self._cpu_tuning = cpu_tuning
         self._cpu_topology = cpu_topology
         self._cpu_values: dict[str, tuple[int, int]] | None = None
+        self._cpu_scheme: str | None = None
         self._job_done.connect(self._on_job_done)
 
     # ------------------------------------------------------------------ read-only properties
@@ -271,7 +288,7 @@ class Controller(QObject):
 
     def _current_interval(self) -> int:
         ms = self._settings["refresh_ms"]
-        return ms if self._visible else max(ms, HIDDEN_INTERVAL_MS)
+        return ms if (self._visible or self._overlay_visible) else max(ms, HIDDEN_INTERVAL_MS)
 
     def _history_capacity(self) -> int:
         return max(30, min(1200, math.ceil(HISTORY_SECONDS * 1000 / self._settings["refresh_ms"])))
@@ -293,6 +310,22 @@ class Controller(QObject):
     @property
     def ui_visible(self) -> bool:
         return self._visible
+
+    @Slot(bool)
+    def set_overlay_visible(self, visible: bool) -> None:
+        """Stats overlay shown/hidden: keep the normal refresh rate while it is on screen, even with the
+        main window hidden in the tray."""
+        if visible == self._overlay_visible:
+            return
+        self._overlay_visible = visible
+        if self._poller is not None:
+            self._poller.set_interval(self._current_interval())
+            if visible:
+                self._poller.poll_now()
+
+    @property
+    def overlay_visible(self) -> bool:
+        return self._overlay_visible
 
     # ------------------------------------------------------------------ telemetry
     @Slot(object)
@@ -422,14 +455,20 @@ class Controller(QObject):
         self.set_shift_mode(mode)
         return True
 
-    def _remember_fan_settings(self, state: HwState) -> None:
-        """After a successful fan write: store the fan mode (+ curve when ADVANCED) for later restores."""
-        if state.fan_mode is None:
-            return
-        changes: dict[str, Any] = {"last_fan_mode": state.fan_mode.value}
+    def _remember_fan_settings(self, state: HwState, *, curve_only: bool = False) -> None:
+        """After a successful fan write: store the fan mode (+ curve when ADVANCED) for later restores.
+
+        SILENT is never stored: on this firmware Balanced + silent fans *is* the Silent performance
+        mode, so restoring it would pull the laptop back into Silent. A curve-only write stores
+        just the curve."""
+        changes: dict[str, Any] = {}
         if state.fan_mode is FanMode.ADVANCED and state.fan_curve is not None:
             changes["last_fan_curve"] = curve_to_json(state.fan_curve)
-        self.update_settings(changes)
+        if (not curve_only and state.fan_mode is not None and state.fan_mode is not FanMode.SILENT
+                and state.shift_mode is not ShiftMode.SILENT):
+            changes["last_fan_mode"] = state.fan_mode.value
+        if changes:
+            self.update_settings(changes)
 
     def _restore_fan_settings(self, state: HwState) -> bool:
         """Re-apply the remembered fan mode/curve if the hardware differs. Returns True when queued.
@@ -441,14 +480,15 @@ class Controller(QObject):
         if state.shift_mode is ShiftMode.SILENT:
             return False
         mode = FanMode(saved)
-        if mode not in self._caps.fan_modes:
-            return False
+        if mode is FanMode.SILENT or mode not in self._caps.fan_modes:
+            return False   # SILENT: see _remember_fan_settings (older settings files may hold it)
         curve = None
         if mode is FanMode.ADVANCED:
             curve = curve_from_json(self._settings["last_fan_curve"])
             if curve is not None and self.validate_curve(curve) is not None:
-                log.warning("remembered fan curve rejected by the safety checks; not restored")
-                return False
+                # e.g. curve writes are off: still restore ADVANCED with the curve already in the EC
+                log.info("remembered fan curve not writable now; restoring the fan mode only")
+                curve = None
             if curve is None and state.fan_curve is None:
                 return False   # no curve to run ADVANCED with
         same_curve = curve is None or curve == state.fan_curve
@@ -490,6 +530,7 @@ class Controller(QObject):
         if (plans, active) != (self._plans, self._active_plan):
             self._plans, self._active_plan = plans, active
             self.power_plans_changed.emit(plans, active)
+        self.refresh_power_overlay()
 
     @Slot(str)
     def set_power_plan(self, guid: str) -> None:
@@ -501,6 +542,40 @@ class Controller(QObject):
             self.error.emit(f"Power plan: {e}")
         self._plans = ()   # force a re-emit so the selection snaps to the real state
         self.refresh_power_plans()
+
+    # Windows 11 "Power mode" overlay (Best power efficiency / Balanced / Best performance). Applies to
+    # the current power source only (AC or battery), like the Settings page. Not gated either.
+    @property
+    def has_power_overlay(self) -> bool:
+        return self._power_plans is not None and self._power_plans.supports_overlay
+
+    @property
+    def power_overlay(self) -> str | None:
+        """Cached effective overlay GUID (see powerplan.OVERLAY_NAMES), None if unknown/unsupported."""
+        return self._power_overlay
+
+    @Slot()
+    def refresh_power_overlay(self, force: bool = False) -> None:
+        if not self.has_power_overlay or self._shut_down:
+            return
+        try:
+            overlay = self._power_plans.overlay()   # type: ignore[union-attr]
+        except (PowerPlanError, OSError) as e:
+            log.warning("reading power mode failed: %s", e)
+            return
+        if force or overlay != self._power_overlay:
+            self._power_overlay = overlay
+            self.power_overlay_changed.emit(overlay)
+
+    @Slot(str)
+    def set_power_overlay(self, guid: str) -> None:
+        if not self.has_power_overlay:
+            return
+        try:
+            self._power_plans.set_overlay(guid)   # type: ignore[union-attr]
+        except (PowerPlanError, OSError) as e:
+            self.error.emit(f"Power mode: {e}")
+        self.refresh_power_overlay(force=True)   # re-emit so the selection snaps to the real state
 
     @Slot()
     def open_power_options(self) -> None:
@@ -528,59 +603,88 @@ class Controller(QObject):
         return dict(self._cpu_values or {})
 
     @property
-    def cpu_tuning_backup(self) -> dict[str, list[int]]:
-        return dict(self._settings["cpu_tuning_backup"])
+    def cpu_tuning_backup(self) -> dict[str, dict[str, list[int]]]:
+        """Saved originals per power plan: {scheme GUID: {alias: [charger, battery]}}."""
+        return {s: dict(e) for s, e in self._settings["cpu_tuning_backup"].items()}
+
+    @property
+    def cpu_tuning_scheme(self) -> str | None:
+        """GUID of the power plan the last read values belong to (None before the first read)."""
+        return self._cpu_scheme
+
+    @property
+    def has_cpu_tuning_backup(self) -> bool:
+        """True when the active plan (as last read) has saved original values to restore."""
+        return self._cpu_scheme is not None and self._cpu_scheme in self._settings["cpu_tuning_backup"]
+
+    def _set_cpu_backup_entry(self, scheme: str, entry: dict[str, list[int]] | None) -> None:
+        backups = {s: e for s, e in self._settings["cpu_tuning_backup"].items() if s != scheme}
+        if entry is not None:
+            backups[scheme] = entry
+        self.set_setting("cpu_tuning_backup", backups)
 
     @Slot()
     def refresh_cpu_tuning(self) -> None:
         if self._cpu_tuning is None or self._shut_down:
             return
         try:
-            values = self._cpu_tuning.read()
+            scheme = self._cpu_tuning.active_scheme()
+            values = self._cpu_tuning.read(scheme)
         except (CpuTuningError, OSError) as e:
             log.warning("reading processor settings failed: %s", e)
             return
-        if values != self._cpu_values:
+        if values != self._cpu_values or scheme != self._cpu_scheme:
             self._cpu_values = values
+            self._cpu_scheme = scheme
             self.cpu_tuning_changed.emit(dict(values))
 
     def apply_cpu_tuning(self, changes: dict[str, int]) -> bool:
-        """Write `changes` ({alias: value}, same value on charger and battery). Returns True on success."""
+        """Write `changes` ({alias: value}, same value on charger and battery) to the active power plan,
+        saving that plan's original values first if it has no backup yet. Returns True on success."""
         if self._cpu_tuning is None or not changes:
             return False
         ok = True
-        saved_backup = False
+        scheme: str | None = None
+        saved: dict[str, list[int]] | None = None
         try:
-            current = self._cpu_tuning.read()
-            if not self._settings["cpu_tuning_backup"]:
-                self.set_setting("cpu_tuning_backup", {k: [ac, dc] for k, (ac, dc) in current.items()})
-                saved_backup = True
-            self._cpu_tuning.write(changes)
+            scheme = self._cpu_tuning.active_scheme()   # one plan for the whole operation
+            current = self._cpu_tuning.read(scheme)
+            if scheme not in self._settings["cpu_tuning_backup"]:
+                saved = {k: [ac, dc] for k, (ac, dc) in current.items()}
+                self._set_cpu_backup_entry(scheme, saved)
+            self._cpu_tuning.write(changes, scheme)
         except (CpuTuningError, OSError) as e:
             ok = False
             self.error.emit(f"Processor tuning: {e}")
+        if not ok and scheme is not None and saved is not None:
+            # Nothing was changed: drop the new backup again so "Restore original" stays meaningful.
+            try:
+                now = self._cpu_tuning.read(scheme)
+            except (CpuTuningError, OSError):
+                now = None
+            if now is not None and all(now.get(k) == tuple(v) for k, v in saved.items()):
+                self._set_cpu_backup_entry(scheme, None)
         self._cpu_values = None   # force a re-emit so the card snaps to the real state
         self.refresh_cpu_tuning()
-        if not ok and saved_backup and self._cpu_values is not None:
-            # Nothing was changed: drop the backup again so "Restore original" stays meaningful.
-            backup = {k: tuple(v) for k, v in self._settings["cpu_tuning_backup"].items()}
-            if all(self._cpu_values.get(k) == v for k, v in backup.items()):
-                self.set_setting("cpu_tuning_backup", {})
         return ok
 
     def restore_cpu_tuning(self) -> bool:
-        """Write the saved original values back and clear the backup. Returns True on success."""
-        backup = self._settings["cpu_tuning_backup"]
-        if self._cpu_tuning is None or not backup:
+        """Write the active plan's saved original values back and clear its backup (backups of other
+        plans are kept). Returns True on success."""
+        if self._cpu_tuning is None:
             return False
         try:
-            self._cpu_tuning.write({k: (v[0], v[1]) for k, v in backup.items()})
+            scheme = self._cpu_tuning.active_scheme()
+            backup = self._settings["cpu_tuning_backup"].get(scheme)
+            if not backup:
+                ok = False
+            else:
+                self._cpu_tuning.write({k: (v[0], v[1]) for k, v in backup.items()}, scheme)
+                self._set_cpu_backup_entry(scheme, None)
+                ok = True
         except (CpuTuningError, OSError) as e:
             self.error.emit(f"Processor tuning: {e}")
             ok = False
-        else:
-            self.set_setting("cpu_tuning_backup", {})
-            ok = True
         self._cpu_values = None
         self.refresh_cpu_tuning()
         return ok
@@ -648,15 +752,20 @@ class Controller(QObject):
             if is_write and err is None and state.shift_mode is not None:
                 self.set_setting("last_shift_mode", state.shift_mode.value)
             if is_write and err is None and label in FAN_WRITE_LABELS:
-                self._remember_fan_settings(state)
+                self._remember_fan_settings(state, curve_only=label == "Fan curve")
             if not self._restore_checked:
                 self._restore_checked = True
-                # A restored performance mode re-applies the fans after it lands (branch below).
-                if not self._restore_shift_mode(state):
-                    self._restore_fan_settings(state)
-            elif is_write and err is None and label == SHIFT_WRITE_LABEL and self._pending == 0:
-                # Only when nothing else is queued: a profile queues its own fan settings after the mode.
-                self._restore_fan_settings(state)
+                self._fan_restore_due = True
+                self._restore_shift_mode(state)
+            elif is_write and err is None and label == SHIFT_WRITE_LABEL:
+                self._fan_restore_due = True
+        if is_write and label in FAN_WRITE_LABELS:
+            self._fan_restore_due = False      # an explicit fan write (e.g. from a preset) wins
+        # Restore once the queue has drained, so queued jobs (a preset's fan settings, a state
+        # read, a failed startup mode restore) never cancel or race it.
+        if self._fan_restore_due and self._pending == 0 and self._state_loaded:
+            self._fan_restore_due = False
+            self._restore_fan_settings(self._state)
         if err is not None:
             self.error.emit(f"{label}: {err}")
         if is_write:

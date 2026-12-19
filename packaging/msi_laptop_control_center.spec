@@ -1,6 +1,7 @@
 # PyInstaller spec: `make build` (uv run pyinstaller ... packaging/msi_laptop_control_center.spec).
 #
-# onedir + windowed (no console). Output: dist/MSILaptopControlCenter/MSILaptopControlCenter.exe
+# onedir + windowed (no console). `make build` (tools/build.py) writes a new versioned folder each time:
+# dist/MSILaptopControlCenter-<version>-b<N>/MSILaptopControlCenter.exe (earlier builds are kept).
 #
 # Elevation: uac_admin=True embeds a requireAdministrator manifest, so the exe always runs elevated
 # (one UAC prompt per manual start; none when started by the "Start with Windows" logon task, which
@@ -15,6 +16,31 @@ sys.path.insert(0, str(ROOT / "src"))
 from make_icon import write_icon  # noqa: E402
 
 ICON = write_icon(ROOT / "build" / "msilcc.ico")
+
+# tools/build.py (make build) sets these for a versioned output folder; a plain `pyinstaller <spec>`
+# still builds dist/MSILaptopControlCenter without version info.
+BUILD_NAME = os.environ.get("MSILCC_BUILD_NAME", "MSILaptopControlCenter")
+FILE_VERSION = os.environ.get("MSILCC_FILE_VERSION")
+
+
+def _version_info(file_version: str):
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo)
+    nums = tuple(int(x) for x in file_version.split("."))
+    text = ".".join(str(n) for n in nums)
+    return VSVersionInfo(
+        ffi=FixedFileInfo(filevers=nums, prodvers=nums),
+        kids=[
+            StringFileInfo([StringTable("040904B0", [
+                StringStruct("FileDescription", "MSI Laptop Control Center"),
+                StringStruct("ProductName", "MSI Laptop Control Center"),
+                StringStruct("FileVersion", text),
+                StringStruct("ProductVersion", text),
+                StringStruct("OriginalFilename", "MSILaptopControlCenter.exe"),
+            ])]),
+            VarFileInfo([VarStruct("Translation", [0x0409, 1200])]),
+        ],
+    )
 
 # Qt modules the app does not use (PySide6-Essentials ships many). Keep QtCore/Gui/Widgets/Svg/Network.
 QT_EXCLUDES = [
@@ -46,7 +72,7 @@ a = Analysis(
         "msi_laptop_control_center.hw.msi_wmi", "msi_laptop_control_center.hw.mock", "msi_laptop_control_center.hw.null",
         "msi_laptop_control_center.ui.pages.dashboard", "msi_laptop_control_center.ui.pages.performance",
         "msi_laptop_control_center.ui.pages.fans", "msi_laptop_control_center.ui.pages.battery",
-        "msi_laptop_control_center.ui.pages.settings", "msi_laptop_control_center.ui.widgets.profiles_card",
+        "msi_laptop_control_center.ui.pages.settings", "msi_laptop_control_center.ui.widgets.presets_card",
         "msi_laptop_control_center.telemetry.winbattery", "msi_laptop_control_center.telemetry.winsys",
         "PySide6.QtSvg", "PySide6.QtNetwork",
         "win32com.client", "pythoncom", "pywintypes",
@@ -97,6 +123,7 @@ exe = EXE(
     strip=False,
     upx=False,
     disable_windowed_traceback=False,
+    version=_version_info(FILE_VERSION) if FILE_VERSION else None,
 )
 
 coll = COLLECT(
@@ -105,5 +132,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="MSILaptopControlCenter",
+    name=BUILD_NAME,
 )

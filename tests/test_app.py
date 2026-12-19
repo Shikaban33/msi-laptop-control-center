@@ -215,15 +215,18 @@ def test_env_backend_honoured(monkeypatch):
     assert f.calls[0][0] == "mock"
 
 
-def test_profiles_attached(config_dir):
+def test_preset_manager_attached(config_dir):
+    from msi_laptop_control_center.presets import PresetManager
     seen = {}
 
     def on_ready(h):
-        seen["profiles"] = h.controller.profiles
-        seen["card"] = h.window.page("performance").profiles_card
+        seen["manager"] = h.controller.presets
+        page = h.window.page("performance")
+        seen["card"] = page.presets_card
+        seen["no_profiles"] = not hasattr(page, "profiles_card")
 
     run(["--mock"], on_ready=on_ready)
-    assert seen["profiles"] is not None and seen["card"] is not None
+    assert isinstance(seen["manager"], PresetManager) and seen["card"] is not None and seen["no_profiles"]
 
 
 # --- backend open failure --------------------------------------------------------------------------

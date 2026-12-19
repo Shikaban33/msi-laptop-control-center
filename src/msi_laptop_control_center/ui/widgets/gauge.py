@@ -19,6 +19,9 @@ _START_DEG = 225.0
 _SPAN_DEG = 270.0
 
 
+#: Largest dial diameter in px (height cap; the width keeps stretching).
+MAX_SIDE_PX = 250
+
 class CircularGauge(QWidget):
     def __init__(
         self,
@@ -31,6 +34,9 @@ class CircularGauge(QWidget):
         super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(150, 150)
+        # Cap the height: on a maximised/full-screen window the gauges would otherwise grow to
+        # ~380 px and push the graphs and stats down. The width still stretches (dial stays centred).
+        self.setMaximumHeight(MAX_SIDE_PX)
         self._title = title
         self._min, self._max = float(minimum), float(maximum)
         self._color = color

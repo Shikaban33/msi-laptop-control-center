@@ -724,10 +724,12 @@ def _write_curve(t: EcTransport, regs: CurveRegs, points: tuple[FanCurvePoint, .
     """Point 0 has no temperature register (it is the speed below the first threshold)."""
     for addr, p in zip(regs.speed_addrs, points):
         _write_verified(t, addr, p.speed_pct)
-    for i, (addr, p) in enumerate(zip(regs.temp_addrs, points[1:])):
+    for addr, p in zip(regs.temp_addrs, points[1:]):
         _write_verified(t, addr, p.temp_c)
-        if regs.down_temp_addrs is not None:
-            _write_verified(t, regs.down_temp_addrs[i], max(0, p.temp_c - regs.hysteresis_c))
+    # `down_temp_addrs` are deliberately NOT written: on EC 1585EMS1 they hold the firmware's
+    # hysteresis *step sizes* (factory 8/3/3/3/3/3 C), not absolute temperatures. Writing
+    # "up - 3" there (as this code used to) gave e.g. a 47 C hysteresis, so the fans never slowed
+    # down. Leaving them alone keeps the firmware's own hysteresis for any curve we write.
 
 
 def _temp(raw: int) -> float | None:

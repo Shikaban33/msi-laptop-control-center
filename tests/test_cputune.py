@@ -17,6 +17,7 @@ from msi_laptop_control_center.cputune import (  # noqa: E402
     BOOST_AGGRESSIVE,
     BOOST_DISABLED,
     BOOST_EFFICIENT,
+    MOCK_SCHEME,
     PRESETS_BY_KEY,
     SCHED_AUTO,
     SCHED_PREFER_EFFICIENT,
@@ -126,13 +127,22 @@ class FakePowrProf:
     """powrprof.dll stand-in working on the ctypes byref() objects it receives. Never touches Windows."""
 
     SCHEME = "381b4222-f694-41f0-9685-ff5bb260df2e"
+    OTHER = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 
     def __init__(self, values: dict[str, tuple[int, int]]) -> None:
-        self.values = {SETTINGS[k]: list(v) for k, v in values.items()}
+        self.schemes = {s: {SETTINGS[k]: list(v) for k, v in values.items()} for s in (self.SCHEME, self.OTHER)}
+        self.active = self.SCHEME
         self.writes: list[tuple[str, str, int]] = []
+        self.write_schemes: list[str] = []
         self.applied = 0
         self.write_rc = 0
+        self.fail_on_write: int | None = None    # 0-based index of the write call that fails
+        self.on_write = None                     # callback(self) before each write (simulate a plan switch)
         self._keep: list[object] = []
+
+    @property
+    def values(self):
+        return self.schemes[self.SCHEME]
 
     @staticmethod
     def _guid(ref) -> str:
@@ -141,15 +151,14 @@ class FakePowrProf:
     def PowerGetActiveScheme(self, root, out):  # noqa: N802
         ptr = out._obj
         g = ptr._type_()
-        ctypes.memmove(ctypes.byref(g), uuid.UUID(self.SCHEME).bytes_le, 16)
+        ctypes.memmove(ctypes.byref(g), uuid.UUID(self.active).bytes_le, 16)
         self._keep.append(g)
         ptr.contents = g
         return 0
 
     def _read(self, i, scheme, sub, setting, out):
-        assert self._guid(scheme) == self.SCHEME
         assert self._guid(sub) == "54533251-82be-4824-96c1-47b60b740d00"
-        v = self.values.get(self._guid(setting))
+        v = self.schemes[self._guid(scheme)].get(self._guid(setting))
         if v is None:
             return 2
         out._obj.value = v[i]
@@ -161,22 +170,27 @@ class FakePowrProf:
     def PowerReadDCValueIndex(self, root, scheme, sub, setting, out):  # noqa: N802
         return self._read(1, scheme, sub, setting, out)
 
-    def _write(self, i, setting, value):
+    def _write(self, i, scheme, setting, value):
+        if self.on_write is not None:
+            self.on_write(self)
         if self.write_rc:
             return self.write_rc
-        g = self._guid(setting)
+        if self.fail_on_write is not None and len(self.writes) == self.fail_on_write:
+            return 87
+        g, sch = self._guid(setting), self._guid(scheme)
         self.writes.append(("AC" if i == 0 else "DC", g, value.value))
-        self.values[g][i] = value.value
+        self.write_schemes.append(sch)
+        self.schemes[sch][g][i] = value.value
         return 0
 
     def PowerWriteACValueIndex(self, root, scheme, sub, setting, value):  # noqa: N802
-        return self._write(0, setting, value)
+        return self._write(0, scheme, setting, value)
 
     def PowerWriteDCValueIndex(self, root, scheme, sub, setting, value):  # noqa: N802
-        return self._write(1, setting, value)
+        return self._write(1, scheme, setting, value)
 
     def PowerSetActiveScheme(self, root, scheme):  # noqa: N802
-        assert self._guid(scheme) == self.SCHEME
+        assert self._guid(scheme) == self.active   # only ever re-applies the plan that is active
         self.applied += 1
         return 0
 
@@ -221,11 +235,48 @@ def test_windows_provider_errors():
     assert dll.applied == 0
 
 
+def test_windows_provider_partial_failure_still_reapplies():
+    dll = FakePowrProf(ORIGINAL)
+    p = WindowsProcessorTuning(powrprof=dll, kernel32=FakeKernel32())
+    dll.fail_on_write = 2                     # PERFBOOSTMODE AC+DC succeed, PERFEPP AC fails
+    with pytest.raises(CpuTuningError, match="writing PERFEPP .charger.*error 87"):
+        p.write({"PERFBOOSTMODE": 0, "PERFEPP": 70})
+    assert dll.applied == 1                   # the stored PERFBOOSTMODE change is made active
+    assert p.read()["PERFBOOSTMODE"] == (0, 0)
+    # a failure on the very first write changes nothing: no re-apply
+    dll.writes.clear()
+    dll.fail_on_write = 0
+    with pytest.raises(CpuTuningError):
+        p.write({"PERFEPP": 70})
+    assert dll.applied == 1
+
+
+def test_windows_provider_explicit_scheme_survives_plan_switch():
+    dll = FakePowrProf(ORIGINAL)
+    p = WindowsProcessorTuning(powrprof=dll, kernel32=FakeKernel32())
+    assert p.active_scheme() == FakePowrProf.SCHEME
+
+    def switch(d):
+        d.active = FakePowrProf.OTHER
+    dll.on_write = switch                     # the user switches plans in the middle of the write
+    p.write({"PERFBOOSTMODE": 0, "PERFEPP": 70}, FakePowrProf.SCHEME)
+    assert set(dll.write_schemes) == {FakePowrProf.SCHEME}
+    assert dll.applied == 0                   # not re-activated: that would undo the user's switch
+    assert p.read(FakePowrProf.SCHEME)["PERFBOOSTMODE"] == (0, 0)
+    assert p.read(FakePowrProf.OTHER)["PERFBOOSTMODE"] == (2, 2)
+    with pytest.raises(CpuTuningError, match="invalid power scheme"):
+        p.read("not-a-guid")
+
+
 def test_mock_provider_and_factory():
     m = MockProcessorTuning()
     assert m.read() == ORIGINAL
     m.write({"PERFBOOSTMODE": 0, "PERFEPP": (1, 2)})
     assert m.read()["PERFBOOSTMODE"] == (0, 0) and m.read()["PERFEPP"] == (1, 2)
+    assert m.active_scheme() == MOCK_SCHEME
+    m.switch(FakePowrProf.OTHER, ORIGINAL)
+    m.write({"PERFEPP": 10})
+    assert m.read(MOCK_SCHEME)["PERFEPP"] == (1, 2) and m.read()["PERFEPP"] == (10, 10)
     assert isinstance(create_cpu_tuning("mock"), MockProcessorTuning)
     assert create_cpu_tuning("fake") is None
 
@@ -259,17 +310,31 @@ def test_from_values_matching_and_cap():
 
 
 def test_backup_validation():
-    raw = {"PERFEPP": [45, 60], "PERFBOOSTMODE": [2, 9], "NOPE": [1, 1], "PROCTHROTTLEMAX": "x",
-           "SCHEDPOLICY": [True, 5], "PROCTHROTTLEMAX1": [100, 100, 1]}
-    assert sanitize_backup(raw) == {"PERFEPP": [45, 60]}
+    entry = {"PERFEPP": [45, 60], "PERFBOOSTMODE": [2, 9], "NOPE": [1, 1], "PROCTHROTTLEMAX": "x",
+             "SCHEDPOLICY": [True, 5], "PROCTHROTTLEMAX1": [100, 100, 1]}
+    upper = FakePowrProf.OTHER.upper()
+    raw = {MOCK_SCHEME: entry, upper: {"PERFEPP1": [1, 2]}, "not-a-guid": {"PERFEPP": [1, 1]},
+           FakePowrProf.SCHEME[:-1] + "0": {"NOPE": [1, 1]}, "x": 5}
+    clean = {MOCK_SCHEME: {"PERFEPP": [45, 60]}, FakePowrProf.OTHER: {"PERFEPP1": [1, 2]}}
+    assert sanitize_backup(raw) == clean
     assert sanitize_backup([1, 2]) == {}
     assert DEFAULT_SETTINGS["cpu_tuning_backup"] == {}
     assert list(DEFAULT_SETTINGS).index("cpu_tuning_backup") == list(DEFAULT_SETTINGS).index(
-        "auto_profile_battery") + 1
-    assert config.validate({"cpu_tuning_backup": raw})["cpu_tuning_backup"] == {"PERFEPP": [45, 60]}
+        "active_preset") + 1   # active_preset follows auto_preset_battery (see test_presets)
+    assert config.validate({"cpu_tuning_backup": raw})["cpu_tuning_backup"] == clean
     assert config.validate({"cpu_tuning_backup": [1]})["cpu_tuning_backup"] == {}
-    assert _sanitize({"cpu_tuning_backup": raw})["cpu_tuning_backup"] == {"PERFEPP": [45, 60]}
+    assert _sanitize({"cpu_tuning_backup": raw})["cpu_tuning_backup"] == clean
     assert _sanitize({"cpu_tuning_backup": None})["cpu_tuning_backup"] == {}
+
+
+def test_old_flat_backup_is_dropped(caplog):
+    flat = {"PERFEPP": [45, 60], "PROCTHROTTLEMAX": [30, 30]}     # pre-plan format: plan unknown
+    with caplog.at_level("WARNING"):
+        assert sanitize_backup(flat) == {}
+    assert "old-format backup" in caplog.text
+    assert config.validate({"cpu_tuning_backup": flat})["cpu_tuning_backup"] == {}
+    # mixed: the per-plan entries survive
+    assert sanitize_backup({**flat, MOCK_SCHEME: {"PERFEPP": [1, 1]}}) == {MOCK_SCHEME: {"PERFEPP": [1, 1]}}
 
 
 # ------------------------------------------------------------------ controller + UI
@@ -302,17 +367,49 @@ def test_controller_backup_and_restore(app):
         c = h.controller
         assert c.cpu_tuning_values == ORIGINAL
         assert c.apply_cpu_tuning(PRESETS_BY_KEY["coolest"].tuning.to_values(True))
-        backup = {k: list(v) for k, v in ORIGINAL.items()}
+        backup = {MOCK_SCHEME: {k: list(v) for k, v in ORIGINAL.items()}}
         assert c.cpu_tuning_backup == backup
         assert saved[-1]["cpu_tuning_backup"] == backup                  # persisted
         assert c.cpu_tuning_values["PROCTHROTTLEMAX"] == (100, 100)
+        assert c.has_cpu_tuning_backup and c.cpu_tuning_scheme == MOCK_SCHEME
         # a second change keeps the first backup
         assert c.apply_cpu_tuning({"PERFEPP": 70})
         assert c.cpu_tuning_backup == backup
         assert c.restore_cpu_tuning()
         assert tuning.read() == ORIGINAL
         assert c.cpu_tuning_backup == {}
+        assert not c.has_cpu_tuning_backup
         assert not c.restore_cpu_tuning()                                 # nothing left to restore
+    finally:
+        _close(h)
+
+
+def test_controller_backup_is_per_power_plan(app):
+    tuning = MockProcessorTuning()
+    h = _build(app, tuning)
+    try:
+        c = h.controller
+        other = FakePowrProf.OTHER
+        b_orig = {**ORIGINAL, "PERFEPP": (70, 70)}
+        assert c.apply_cpu_tuning({"PERFBOOSTMODE": 0})                  # plan A
+        tuning.switch(other, b_orig)                                      # user switches to plan B
+        c.refresh_cpu_tuning()
+        assert c.cpu_tuning_scheme == other and not c.has_cpu_tuning_backup
+        assert c.apply_cpu_tuning({"PERFEPP": 20})                        # B gets its own backup
+        assert c.cpu_tuning_backup[other]["PERFEPP"] == [70, 70]
+        assert c.cpu_tuning_backup[MOCK_SCHEME]["PERFBOOSTMODE"] == [2, 2]
+        # restore on B writes B's originals into B only, and keeps A's backup
+        assert c.restore_cpu_tuning()
+        assert tuning.read(other) == b_orig
+        assert tuning.read(MOCK_SCHEME)["PERFBOOSTMODE"] == (0, 0)
+        assert list(c.cpu_tuning_backup) == [MOCK_SCHEME]
+        assert not c.restore_cpu_tuning()                                 # nothing for B any more
+        assert tuning.read(MOCK_SCHEME)["PERFBOOSTMODE"] == (0, 0)
+        tuning.switch(MOCK_SCHEME)
+        c.refresh_cpu_tuning()
+        assert c.has_cpu_tuning_backup
+        assert c.restore_cpu_tuning()
+        assert tuning.read() == ORIGINAL and c.cpu_tuning_backup == {}
     finally:
         _close(h)
 
@@ -320,7 +417,7 @@ def test_controller_backup_and_restore(app):
 def test_controller_failed_write_reports_error_and_drops_backup(app):
     tuning = MockProcessorTuning()
 
-    def deny(_values):
+    def deny(_values, _scheme=None):
         raise CpuTuningError("access denied. Administrator rights are needed")
     tuning.write = deny
     h = _build(app, tuning)
@@ -365,6 +462,58 @@ def test_tuning_card_presets_manual_and_restore(app):
         assert tuning.read() == ORIGINAL
         assert not card.restore_button.isEnabled()
         assert not card.warning.isHidden()
+    finally:
+        _close(h)
+
+
+def test_tuning_card_shows_low_max_state_without_phantom_change(app):
+    low = {**ORIGINAL, "PROCTHROTTLEMAX1": (2, 2), "PERFEPP": (45, 45), "PERFEPP1": (45, 45)}
+    tuning = MockProcessorTuning(low)
+    h = _build(app, tuning)
+    try:
+        card = h.window.page("performance").cpu_tuning_card
+        assert card.max_p.value() == 2 and card.max_p.label.text() == "2%"
+        assert card.pending_changes() == {}
+        assert not card.apply_button.isEnabled()
+    finally:
+        _close(h)
+
+
+def test_tuning_card_preset_resyncs_after_failed_apply_and_read(app):
+    tuning = MockProcessorTuning()
+
+    def deny(_values, _scheme=None):
+        raise CpuTuningError("access denied")
+
+    def broken(_scheme=None):
+        raise CpuTuningError("read failed")
+    h = _build(app, tuning)
+    try:
+        card = h.window.page("performance").cpu_tuning_card
+        assert card.presets.value() is None
+        tuning.write = deny
+        tuning.read = broken
+        card.presets.buttons["coolest"].click()
+        assert card.presets.value() is None                 # not left checked
+        assert "could not be read" in card.status.text()
+    finally:
+        _close(h)
+
+
+def test_tuning_card_restore_follows_active_plan(app):
+    tuning = MockProcessorTuning()
+    h = _build(app, tuning)
+    try:
+        c = h.controller
+        card = h.window.page("performance").cpu_tuning_card
+        card.presets.buttons["cooler"].click()
+        assert card.restore_button.isEnabled()
+        tuning.switch(FakePowrProf.OTHER, ORIGINAL)
+        c.refresh_cpu_tuning()                                # same values as before, other plan
+        assert not card.restore_button.isEnabled()
+        tuning.switch(MOCK_SCHEME)
+        c.refresh_cpu_tuning()
+        assert card.restore_button.isEnabled()
     finally:
         _close(h)
 

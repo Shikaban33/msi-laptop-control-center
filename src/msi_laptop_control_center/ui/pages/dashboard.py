@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from ...telemetry import Snapshot
-from .. import fmt, theme
+from .. import fmt, icons, theme
 from ..controller import HISTORY_SECONDS, Controller
+from ..overlay import set_overlay_enabled
 from ..widgets.common import Card, StatTile
 from ..widgets.core_load import CoreLoadView
 from ..widgets.gauge import CircularGauge
@@ -22,6 +23,16 @@ class DashboardPage(Page):
     def __init__(self, controller: Controller, parent: QWidget | None = None) -> None:
         super().__init__(controller, "Dashboard", "Live temperatures, fans and system load", parent)
         c = controller
+
+        # Stats overlay toggle (top-right of the header)
+        self.overlay_button = QPushButton("Stats overlay")
+        self.overlay_button.setCheckable(True)
+        self.overlay_button.setIcon(icons.icon("dashboard"))
+        self.overlay_button.setToolTip("Small always-on-top window with live stats. Right-click it to customise.")
+        self.overlay_button.setChecked(c.settings["overlay"]["enabled"])
+        self.overlay_button.clicked.connect(lambda on: set_overlay_enabled(c, on))
+        c.settings_changed.connect(self._sync_overlay_button)
+        self.header_actions.addWidget(self.overlay_button)
 
         # --- gauges ---------------------------------------------------------------------------
         gauges = QHBoxLayout()
@@ -112,8 +123,15 @@ class DashboardPage(Page):
         self.layout_.addStretch(1)
         self.update_count = 0
 
+    def _sync_overlay_button(self, s: dict) -> None:
+        on = bool(s["overlay"]["enabled"])
+        if self.overlay_button.isChecked() != on:
+            self.overlay_button.setChecked(on)
+
     def _apply_units(self) -> None:
         u = self.c.temp_unit
+        if u == getattr(self, "_unit", None):
+            return  # another setting changed: keep the graph's cached axis layer, nothing to redraw
         self._unit = u
         self.temp_graph.set_formatters(lambda v, u=u: fmt.temp(v, u),
                                        lambda v, u=u: fmt.temp(v, u, suffix=False))

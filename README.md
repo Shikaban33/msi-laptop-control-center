@@ -1,4 +1,4 @@
-# MSI Laptop Control Center
+﻿# MSI Laptop Control Center
 
 A lightweight replacement for MSI Center on the **MSI Katana 15 B13VGK** (Windows 11), written in
 Python 3.12 + PySide6. It shows live telemetry (CPU/GPU temperatures, fan speeds, clocks, power, battery)
@@ -10,31 +10,120 @@ through MSI's own firmware (WMI/EC) interface and the Windows power API.
 - **Dashboard**: CPU/GPU temperature and fan gauges, 2-minute graphs (plotted by timestamp), CPU/GPU load,
   clocks, VRAM, GPU power, RAM, disk, network, battery, top process, and a **Cores** view with one live
   load bar per logical CPU, grouped into P-cores and E-cores (hover for per-core %).
-- **Performance**: Eco / Silent / Balanced / Performance modes, Cooler Boost, and **profiles** (mode +
-  fan mode/curve + Cooler Boost) with optional automatic switching when the charger is plugged in or removed.
+- **Presets** (top of the Performance page and a tray submenu): **Eco / Normal / High / Extreme** set the
+  power plan, power mode, processor tuning, MSI mode, fan curves and Cooler Boost in one click, and
+  **My presets** saves your own combination of all of these, with optional automatic switching when the
+  charger is plugged in or removed (see [Presets](#presets)).
+- **Performance**: Eco / Silent / Balanced / Performance modes and Cooler Boost.
   The last mode you chose is **remembered and re-applied at startup**, so it survives reboots without MSI Center.
 - **Windows power plan**: a card on the Performance page with one button per plan (Balanced, High
-  performance, ...) and **Power Options…**, which opens the Control Panel page.
+  performance, ...) and **Power Optionsâ€¦**, which opens the Control Panel page. On Windows 11 a **Power mode**
+  row (Best power efficiency / Balanced / Best performance) sets the Settings > System > Power mode for the
+  current power source (charger or battery). A non-Balanced power mode overrides energy preference and core
+  preference; the Processor tuning card shows a hint when that is the case.
 - **Processor tuning** (Performance page): presets **Coolest / Cooler / Full speed** plus manual turbo boost,
   P-core / E-core max speed, energy preference and core preference. These are settings of the active Windows
   power plan (charger and battery); the originals are saved before the first change and **Restore original**
-  writes them back. A warning appears when the E-cores are capped below 100 % (that pushes work onto the
-  hotter P-cores); every preset sets both core types back to 100 %.
+  writes them back. A warning appears when the E-cores are capped harder than the P-cores (that pushes work
+  onto the hotter P-cores); no preset does that.
 - **Fans**: Auto / Silent / Advanced fan modes and a draggable fan-curve editor (curve writes experimental).
 - **Battery & device**: charge limit (e.g. 80 % for longevity), webcam and Fn/Win swap toggles.
-- **Tray**: temperatures in the tooltip, quick mode switch, a **Power plan** submenu, Cooler Boost, quit.
+- **Tray**: temperatures in the tooltip, a **Presets** submenu, quick mode switch, a **Power plan** submenu, Cooler Boost, quit.
   Closing the window keeps the app in the tray (a one-time balloon says so).
 - **Runs as administrator** (needed to read the MSI firmware) and can **start with Windows**, elevated and
-  minimized to the tray, without a UAC prompt (Settings → Window → *Start with Windows*).
+  minimized to the tray, without a UAC prompt (Settings â†’ Window â†’ *Start with Windows*).
 - Low overhead: telemetry runs on a worker thread, slows to 5 s while the window is hidden, the dGPU is
   not woken up just to be polled. Starts in about 0.3 s.
 - Single instance: launching it again brings the running window to the front.
+- **Stats overlay**: a small always-on-top window with live stats (see below).
+
+## Presets
+
+Four built-in one-click presets. Each one sets every row of the table, in this order: Windows power plan â†’
+Windows power mode â†’ processor settings of the (now active) plan â†’ MSI performance mode â†’ fan mode + curves â†’
+Cooler Boost. All writes go through the same safety checks and worker as manual changes; the processor
+originals of the plan are saved first (so **Restore original** still works), and the chosen fans are
+remembered like a manual fan change. The last applied preset is highlighted ("Last applied"); changing a
+setting by hand afterwards keeps your change until you apply a preset again.
+
+| | Eco | Normal | High | Extreme |
+|---|---|---|---|---|
+| MSI performance mode | Balanced* | Balanced | Performance | Performance |
+| Cooler Boost | off | off | off | **on** |
+| Fans | Advanced (curve) | Advanced (curve) | Advanced (curve) | Advanced (curve) |
+| CPU curve (Â°C/%) | 0/40 55/45 65/50 72/60 78/70 85/85 92/100 | 0/40 55/45 63/55 70/65 77/75 84/85 90/100 | 0/40 50/50 60/62 68/72 75/82 82/92 88/100 | 0/50 45/60 55/70 63/80 70/90 77/100 85/100 |
+| GPU curve (Â°C/%) | 0/40 58/40 66/45 74/55 80/70 86/85 92/100 | 0/40 55/40 63/50 70/60 77/72 84/85 90/100 | 0/40 50/50 60/62 67/72 73/82 79/92 85/100 | same as CPU |
+| Turbo boost (PERFBOOSTMODE) | Off (0) | On (1) | Aggressive (2) | Aggressive (2) |
+| P-core / E-core max | 30 % / 50 % | 50 % / 70 % | 100 % / 100 % | 100 % / 100 % |
+| Energy preference (EPP) | 80 | 50 | 30 | 10 |
+| Core preference long / short threads | Prefer efficient / Prefer efficient | Prefer efficient / Prefer efficient | Automatic / Automatic | Automatic / Prefer performance |
+| Windows power plan | Balanced | Balanced | Balanced | Balanced |
+| Windows power mode | Balanced | Balanced | Balanced | Best performance |
+
+\* Eco uses MSI Balanced rather than MSI Eco ("Super Battery"): Super Battery switches the GPU fan off
+whenever the dedicated GPU idles, regardless of the fan curve. Eco keeps power low through its CPU limits instead.
+
+Fallbacks: with hardware writes off, only the Windows parts (plan, power mode, processor) are applied and the
+summary says the MSI parts were skipped. When fan-curve writes are unavailable (the default on the real
+backend until *Settings > Experimental: fan curve writes* is enabled), the fans are set to **Auto** instead and
+the summary says "fans: firmware auto curve (custom curves off)". When the Balanced plan does not exist, the plan step is skipped. Power mode applies to the current
+power source only (charger or battery), like the Windows Settings page.
+
+### My presets (custom presets)
+
+Below the built-in presets, **My presets** holds up to 16 presets of your own. Set things up the way you
+like them (MSI mode, P-/E-core limits, turbo, fans and curve, Cooler Boost, power plan, power mode), then
+click **Save current as preset…** and give it a name (1–40 characters; not a built-in name, and not a name you
+already use, ignoring case). The preset stores the current MSI mode, fan mode (plus the curve when the fans
+are on Advanced), Cooler Boost, the processor settings of the active plan (charger values), the active power
+plan and the power mode. Anything that cannot be read on your machine is stored as *unchanged* and is left
+alone when the preset is applied. Click a preset to apply it (same order and safety rules as the built-ins);
+hover it to see every value. The **⋯** button (or a right-click) offers **Update from current**, **Rename…**
+and **Delete** (with confirmation). Custom presets also appear in the tray **Presets** submenu, below the
+built-ins.
+
+**On charger / On battery**: two drop-downs in the Presets card choose a preset (built-in or your own) that is
+applied automatically when the charger is plugged in or removed. The new state must hold for 3 seconds, the
+first reading at startup never switches, and nothing is applied while hardware writes are off.
+
+Older versions had **profiles** (mode + fans + Cooler Boost). They are not carried over: the first start
+of this version removes them (and their charger/battery auto-switch) from the settings. Save the
+setups you want to keep again with **Save current as preset…**.
+
+## Stats overlay
+
+A small, frameless, always-on-top window with compact live stats (like the MSI Afterburner / RTSS on-screen
+display), grouped under CPU / GPU / Fans / System headers. Turn it on with the **Stats overlay** button at the
+top right of the Dashboard, the **Stats overlay** item in the tray menu, or *Settings â†’ Window â†’ Stats overlay*;
+it comes back on the next start if it was on when you quit.
+
+- **Move** it by dragging with the left mouse button (the position is saved). **Right-click** it for
+  *Settingsâ€¦*, *Lock position*, *Click-through* and *Close*.
+- **Customise** (*Settingsâ€¦*, the tray's *Overlay settingsâ€¦* or *Settings â†’ Customizeâ€¦*), applied live: which
+  metrics and in what order (CPU temp/load/clock/busiest core/top process; GPU temp/load/core and memory
+  clock/power/VRAM; CPU and GPU fan rpm and %; RAM; battery % and rate; network down/up; MSI performance mode),
+  font size (9â€“20 pt), background opacity (30â€“100 %, text stays opaque), group headers, lock, click-through,
+  reset position. A sleeping dGPU shows "asleep", missing data "â€“".
+- **Layouts**: save the current look (metrics and order, font size, opacity, headers, optionally the
+  position) under a name and switch between them from the *Layout* row of the overlay settings, the overlay's
+  right-click *Layouts* menu or the tray's *Overlay layouts* menu (which also turns the overlay on). Built-in
+  starters *Full*, *Gaming* and *Minimal* can be applied or copied with *Save asâ€¦*; your own layouts (up to 20)
+  can also be updated, renamed and deleted. After changing a setting the layout shows as "(modified)".
+  Lock, click-through and on/off are not part of a layout.
+- **Click-through** makes the overlay ignore the mouse completely, so it can then only be changed from the tray
+  menu or the Settings page.
+- While the overlay is visible, sensors keep the normal refresh interval even with the main window hidden in
+  the tray (otherwise the poller slows to 5 s).
+- **No FPS counter**: measuring frame rate needs hooking into the game's rendering (what RTSS does); this app
+  does not inject into other processes.
+- It is a normal top-level window, so it stays above **borderless / windowed** games only, not
+  exclusive-fullscreen ones.
 
 ## Safety model
 
 - **Hardware writes are on by default.** The app is meant to replace MSI Center, so it can change the
   performance mode, fans, Cooler Boost and battery settings from the first start; the sidebar shows
-  **"● Hardware writes ON"**. You can turn them off in *Settings → Hardware control → Enable hardware
+  **"â— Hardware writes ON"**. You can turn them off in *Settings â†’ Hardware control â†’ Enable hardware
   writes*; turning them off first hands fan control back to the firmware (AUTO fan mode, Cooler Boost off),
   exactly as quitting does. Turning them on again asks for confirmation. The switch takes effect
   immediately and is saved.
@@ -42,7 +131,7 @@ through MSI's own firmware (WMI/EC) interface and the Windows power API.
   (`last_shift_mode`). At startup, once the firmware state has been read, the saved mode is applied again
   if writes are possible and the firmware reports a different one (`restore_shift_mode`, on by default).
   Nothing else is re-applied at startup.
-- Profile auto-switch (AC / battery) only acts while writes are enabled, never at startup, and only after
+- Preset auto-switch (AC / battery) only acts while writes are enabled, never at startup, and only after
   the charger state has been stable for 3 seconds, so a flickering charger cannot cause repeated writes.
 - Writes only work when the EC firmware matches a known register map (`hw/ec_map.py`); unknown firmware
   is always read-only. Every value is range-checked (`hw/safety.py`) and verified by reading it back.
@@ -69,7 +158,7 @@ through MSI's own firmware (WMI/EC) interface and the Windows power API.
   without a UAC prompt. `schtasks.exe` is only used to create or remove the task when you flip the toggle
   (and to check whether it exists when the Settings page opens). Turning the toggle off deletes the task.
 - **Requires MSI's `MSI_ACPI` WMI class**, which MSI Center's NBFoundation service registers
-  (`WmiAcpi` → `MofImagePath` = `msiapcfg.dll`). **Uninstalling MSI Center can remove that registration**,
+  (`WmiAcpi` â†’ `MofImagePath` = `msiapcfg.dll`). **Uninstalling MSI Center can remove that registration**,
   after which this app can only show basic telemetry (no fan speeds, EC temperatures or controls). See
   *Using it without MSI Center* below.
 - No network access. The only system changes are the ones listed above (firmware writes, power plan,
@@ -81,7 +170,7 @@ This app restores the performance mode at boot (with *Start with Windows*), so M
 to run. Rather than uninstalling it:
 
 1. In MSI Center, turn off its own autostart / close its UI, and disable its startup entry in Task Manager
-   → Startup apps if needed.
+   â†’ Startup apps if needed.
 2. Keep the **MSI Foundation Service** (NBFoundation) installed; it provides the `MSI_ACPI` interface.
 3. Turn on *Start with Windows* in this app.
 
@@ -98,7 +187,8 @@ make sync        # create .venv and install dependencies
 make run-mock    # simulated laptop: safe, try the UI first (never elevates)
 make run         # real MSI backend; relaunches itself elevated (UAC prompt)
 make run-admin   # real MSI backend elevated, with a console window showing the log
-make build       # dist\MSILaptopControlCenter\MSILaptopControlCenter.exe (always runs as administrator)
+make build       # NEW folder each time: dist\MSILaptopControlCenter-<version>-b<N>\MSILaptopControlCenter.exe
+                 # (always runs as administrator; earlier builds are kept; version from __init__.py/pyproject.toml)
 ```
 
 Command line (`uv run python -m msi_laptop_control_center --help`):
@@ -116,14 +206,18 @@ Command line (`uv run python -m msi_laptop_control_center --help`):
 Environment: `MSILCC_BACKEND=mock|msi|auto`, `MSILCC_CONFIG_DIR=<dir>` (settings/log location).
 
 Files: settings in `%APPDATA%\MSILaptopControlCenter\settings.json` (atomic, debounced writes; a corrupted file
-is kept as `settings.json.bak`), logs in `%APPDATA%\MSILaptopControlCenter\logs\msilcc.log` (rotated, 3 × 512 KB).
+is kept as `settings.json.bak`), logs in `%APPDATA%\MSILaptopControlCenter\logs\msilcc.log` (rotated, 3 Ã— 512 KB).
 On first start, `settings.json` from the old `%APPDATA%\MSIControlCenter` folder (from before the rename) is
 copied over once (`config.migrate_old_config`; skipped when `MSILCC_CONFIG_DIR` is set). The old folder is
 left in place. The startup task is stored in Task Scheduler, not in these files.
 
 Other targets: `make test`, `make lint`, `make fmt`, `make check` (lint + compileall + tests),
 `make build` (PyInstaller, `packaging/msi_laptop_control_center.spec`, ~58 MB onedir),
-`make profile-startup`, `make clean`.
+`make profile-startup`, `make clean` (temporary files and caches only; builds in `dist\` are kept),
+`make clean-builds` (also deletes every build). Each build's exe carries file version `<version>.<N>`
+and its folder has a `BUILD_INFO.txt` (date, git commit). To release a new version, change `version` in
+`pyproject.toml` and `__version__` in `src/msi_laptop_control_center/__init__.py` (the build checks they match).
+If "Start with Windows" is on, turn it off and on again from the new build so it starts that build.
 
 ## First real run checklist
 
@@ -131,20 +225,20 @@ Writes are on from the first start, so the app may already apply a remembered mo
 For a read-only comparison, turn writes off first.
 
 1. `make run-mock` and click through every page so you know where things are.
-2. `make run-admin` (accept the UAC prompt), then *Settings → Enable hardware writes* **off**. Compare the
+2. `make run-admin` (accept the UAC prompt), then *Settings â†’ Enable hardware writes* **off**. Compare the
    readings with MSI Center / HWiNFO: CPU and GPU temperatures, both fan RPMs, current mode on the
-   Performance page, charge limit, Settings → About → EC firmware (expected `1585EMS1.1xx`). If anything
+   Performance page, charge limit, Settings â†’ About â†’ EC firmware (expected `1585EMS1.1xx`). If anything
    looks wrong, stop here and leave writes off.
-3. *Settings → Enable hardware writes* back on (confirm).
-4. **Performance mode**: switch Silent → Balanced → Performance → Eco and back; watch the fans and power
+3. *Settings â†’ Enable hardware writes* back on (confirm).
+4. **Performance mode**: switch Silent â†’ Balanced â†’ Performance â†’ Eco and back; watch the fans and power
    in the dashboard and verify MSI Center (if open) shows the same mode.
 5. **Cooler Boost**: turn it on (fans go to maximum within a few seconds), then off.
 6. **Battery charge limit**: set 80 %, check that charging stops around 80 %, then set it back as you like.
-7. **Power plan**: switch plans from the Performance page or the tray and check Control Panel → Power
+7. **Power plan**: switch plans from the Performance page or the tray and check Control Panel â†’ Power
    Options shows the same plan.
 8. Quit from the tray and confirm the fans return to normal automatic behaviour. Start again and check the
    last performance mode is restored.
-9. Optional: *Settings → Window → Start with Windows*, sign out and in, and check the app appears in the
+9. Optional: *Settings â†’ Window â†’ Start with Windows*, sign out and in, and check the app appears in the
    tray (after about 10 s) without a UAC prompt.
 10. **Leave fan curves off** until the curve registers are verified: take read-only EC dumps with
     `uv run python tools/ec_dump.py dump-auto.txt` (fan mode Auto) and again after setting a known custom
@@ -158,7 +252,9 @@ src/msi_laptop_control_center/
   __main__.py, app.py   CLI, logging, auto-elevation, single instance, backend open/fallback, crash safety,
                         main loop
   config.py             settings.json load/validate/atomic+debounced save, one-time migration of old settings
-  profiles.py           named profiles + AC/battery auto-switch (applied via the Controller)
+  presets.py            built-in Eco/Normal/High/Extreme and custom presets (power plan, power mode,
+                        processor, MSI mode, fans, Cooler Boost), applied via the Controller; AC/battery
+                        auto-switch (PresetManager); old profile settings are dropped on load
   powerplan.py          Windows power plans via powrprof.dll (ctypes); in-memory mock for the mock backend
   cputune.py            CPU topology (P/E cores via GetLogicalProcessorInformationEx) and processor power
                         settings of the active plan (presets, backup/restore); mocks for the mock backend
@@ -168,17 +264,17 @@ src/msi_laptop_control_center/
   telemetry/            Collector (psutil + NVML + cheap Win32 APIs) -> immutable Snapshot,
                         TelemetryPoller worker thread, History ring buffer
   ui/                   Controller (view-model, single backend worker), MainWindow + lazy pages,
-                        widgets (gauges, graphs, fan-curve editor, profiles card), tray, theme
+                        widgets (gauges, graphs, fan-curve editor, presets card), tray, theme
 tools/                  profile_startup.py, profile_tick.py, ec_dump.py (read-only), elevate.py
                         (make run-admin), make_icon.py, clean.py, dist_size.py
 packaging/              PyInstaller spec (onedir, windowed, trimmed Qt, uac_admin)
 tests/                  pytest: mock backend, fakes (tests/fakes.py), offscreen Qt
 ```
 
-Data flow: `TelemetryPoller` (worker thread) → `Snapshot` signal → `Controller` → visible page / tray.
-User actions → `Controller` → one background worker → `Backend` (safety-checked) → state re-read →
+Data flow: `TelemetryPoller` (worker thread) â†’ `Snapshot` signal â†’ `Controller` â†’ visible page / tray.
+User actions â†’ `Controller` â†’ one background worker â†’ `Backend` (safety-checked) â†’ state re-read â†’
 `state_changed`. Power plan changes go from the `Controller` straight to `powerplan` (fast local calls)
-→ `power_plans_changed`; processor tuning likewise goes to `cputune` → `cpu_tuning_changed`. Settings changes → `settings_changed` → `config.SettingsStore` (500 ms debounce).
+â†’ `power_plans_changed`; processor tuning likewise goes to `cputune` â†’ `cpu_tuning_changed`. Settings changes â†’ `settings_changed` â†’ `config.SettingsStore` (500 ms debounce).
 See `ARCHITECTURE.md` for rules and performance targets.
 
 ## Troubleshooting
@@ -193,7 +289,7 @@ See `ARCHITECTURE.md` for rules and performance targets.
   Reinstall MSI Center (you can close it afterwards; keep the MSI Foundation Service). Meanwhile choose
   *Continue with limited telemetry*, or *Demo* for the simulated backend.
 - **Controls are greyed out**: writes are disabled (Settings), or the EC firmware is not in the known map
-  (Settings → About shows "read-only backend"); the banner on each page says which.
+  (Settings â†’ About shows "read-only backend"); the banner on each page says which.
 - **Performance mode is not restored at startup**: no mode was saved yet (change it once), writes are
   off, or the app did not start (check *Start with Windows* and the log).
 - **Start with Windows does nothing**: check Task Scheduler for the *MSI Laptop Control Center* task. If
@@ -207,5 +303,5 @@ See `ARCHITECTURE.md` for rules and performance targets.
   `python.exe` entry is a different Python process. The value is a share of total CPU, like Task Manager.
   Profiling the real-backend tick with simulated WMI latency (`uv run python tools/profile_tick.py`) gives
   about 0.1 % of total CPU.
-- **GPU shows n/a**: the dGPU is asleep (good for battery) or GPU polling is off (Settings → Monitoring).
+- **GPU shows n/a**: the dGPU is asleep (good for battery) or GPU polling is off (Settings â†’ Monitoring).
 - Start with `--log-level DEBUG` for detailed logs.

@@ -85,6 +85,18 @@ def test_idle_backoff_and_release():
     assert m.nvml_polls == 6
 
 
+@pytest.mark.parametrize(("util", "backs_off"), [(2, True), (3, True), (4, False), (37, False)])
+def test_low_utilisation_counts_as_idle(util, backs_off):
+    # The awake dGPU idles at ~2 %, never exactly 0 %: up to 3 % still counts as idle.
+    dll = FakeNvmlDll(util=util)
+    clock = FakeClock()
+    m = _monitor(dll, probe=lambda: True, clock=clock, idle_polls_before_backoff=3, idle_interval_s=15.0)
+    for _ in range(6):
+        m.read(); clock.advance(1)
+    assert m.nvml_polls == (3 if backs_off else 6)
+    assert dll.calls.get("nvmlShutdown", 0) == (1 if backs_off else 0)
+
+
 def test_unknown_probe_state_polls_slowly():
     dll = FakeNvmlDll()
     clock = FakeClock()

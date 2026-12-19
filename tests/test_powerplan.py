@@ -14,6 +14,10 @@ from msi_laptop_control_center.powerplan import (  # noqa: E402
     BALANCED,
     ERROR_NO_MORE_ITEMS,
     HIGH_PERFORMANCE,
+    OVERLAY_BALANCED,
+    OVERLAY_BEST_EFFICIENCY,
+    OVERLAY_BEST_PERFORMANCE,
+    OVERLAY_NAMES,
     MockPowerPlans,
     PowerPlan,
     PowerPlanError,
@@ -118,6 +122,82 @@ def test_windows_provider_with_fake_dll():
     assert dll.set_calls == [MEDIUM]
 
 
+def test_windows_provider_list_cache_merges_bursts_only():
+    """Listing scans every scheme key (slow with hundreds of leftover plans): bursts reuse one listing."""
+    dll = FakePowrProf({BALANCED: "Balanced"}, BALANCED)
+    scans = []
+    enumerate_ = dll.PowerEnumerate
+    dll.PowerEnumerate = lambda *a: (scans.append(a[4]) if a[4] == 0 else None, enumerate_(*a))[1]
+    pp = WindowsPowerPlans(powrprof=dll, kernel32=FakeKernel32())
+    assert pp.list() == pp.list() == (PowerPlan(BALANCED, "Balanced"),)
+    assert len(scans) == 1
+    # A plan created outside the app moments ago is still accepted: set_active re-lists before rejecting.
+    dll.plans[MEDIUM] = "Medium"
+    pp.set_active(MEDIUM)
+    assert dll.set_calls == [MEDIUM] and len(scans) == 2
+    assert PowerPlan(MEDIUM, "Medium") in pp.list() and len(scans) == 2
+    # The cache expires: an old listing is never reused for long.
+    pp._list_cache = (pp._list_cache[0] - pp.LIST_CACHE_S, pp._list_cache[1])
+    pp.list()
+    assert len(scans) == 3
+
+
+class FakeOverlayPowrProf(FakePowrProf):
+    """Adds the undocumented overlay exports. The setter receives the GUID struct by value."""
+
+    def __init__(self, *a, overlay: str = OVERLAY_BEST_PERFORMANCE) -> None:
+        super().__init__(*a)
+        self.overlay = overlay
+        self.overlay_calls: list[str] = []
+        self.set_rc = 0
+
+    def PowerGetEffectiveOverlayScheme(self, out):  # noqa: N802
+        ctypes.memmove(out, uuid.UUID(self.overlay).bytes_le, 16)
+        return 0
+
+    def PowerSetActiveOverlayScheme(self, g):  # noqa: N802
+        assert isinstance(g, ctypes.Structure)   # by value, not byref()
+        guid = str(uuid.UUID(bytes_le=bytes(g)))
+        self.overlay_calls.append(guid)
+        if self.set_rc == 0:
+            self.overlay = guid
+        return self.set_rc
+
+
+def test_windows_provider_overlay_with_fake_dll():
+    dll = FakeOverlayPowrProf({BALANCED: "Balanced"}, BALANCED)
+    pp = WindowsPowerPlans(powrprof=dll, kernel32=FakeKernel32())
+    assert pp.supports_overlay
+    assert pp.overlay() == OVERLAY_BEST_PERFORMANCE
+    pp.set_overlay("{" + OVERLAY_BALANCED + "}")
+    assert dll.overlay_calls == [OVERLAY_BALANCED]
+    assert pp.overlay() == OVERLAY_BALANCED
+    with pytest.raises(PowerPlanError, match="unknown power mode"):
+        pp.set_overlay(MEDIUM)
+    dll.set_rc = 87
+    with pytest.raises(PowerPlanError, match="error 87"):
+        pp.set_overlay(OVERLAY_BEST_EFFICIENCY)
+    assert pp.overlay() == OVERLAY_BALANCED
+
+
+def test_windows_provider_without_overlay_exports():
+    pp = WindowsPowerPlans(powrprof=FakePowrProf({BALANCED: "Balanced"}, BALANCED), kernel32=FakeKernel32())
+    assert not pp.supports_overlay
+    assert pp.overlay() is None
+    with pytest.raises(PowerPlanError):
+        pp.set_overlay(OVERLAY_BALANCED)
+
+
+def test_mock_provider_overlay():
+    pp = MockPowerPlans()
+    assert pp.supports_overlay and pp.overlay() == OVERLAY_BALANCED
+    pp.set_overlay(OVERLAY_BEST_EFFICIENCY.upper())
+    assert pp.overlay() == OVERLAY_BEST_EFFICIENCY and pp.overlay_set_calls == [OVERLAY_BEST_EFFICIENCY]
+    with pytest.raises(PowerPlanError):
+        pp.set_overlay(MEDIUM)
+    assert set(OVERLAY_NAMES) == {OVERLAY_BEST_EFFICIENCY, OVERLAY_BALANCED, OVERLAY_BEST_PERFORMANCE}
+
+
 def test_windows_provider_reports_api_errors():
     dll = FakePowrProf({BALANCED: "Balanced"}, BALANCED)
     dll.PowerSetActiveScheme = lambda root, scheme: 5
@@ -209,5 +289,60 @@ def test_tray_power_plan_submenu(app):
         assert tray.plan_actions[HIGH_PERFORMANCE].isChecked()
         # the Performance page card follows the tray
         assert h.window.page("performance").power_plan_card.buttons[HIGH_PERFORMANCE].isChecked()
+    finally:
+        _close(h)
+
+
+def test_power_mode_row_and_tuning_hint(app):
+    plans = MockPowerPlans()
+    h = _build(app, {"hw_writes_enabled": False}, plans)
+    seen: list[object] = []
+    errors: list[str] = []
+    h.controller.power_overlay_changed.connect(seen.append)
+    h.controller.error.connect(errors.append)
+    try:
+        assert h.controller.has_power_overlay
+        assert h.controller.power_overlay == OVERLAY_BALANCED
+        card = h.window.page("performance").power_plan_card
+        assert [b.text() for b in card.overlay_buttons.values()] == [
+            "Best power efficiency", "Balanced", "Best performance"]
+        assert card.overlay_buttons[OVERLAY_BALANCED].isChecked()
+        card.overlay_buttons[OVERLAY_BEST_PERFORMANCE].click()
+        assert plans.overlay_set_calls == [OVERLAY_BEST_PERFORMANCE]
+        assert h.controller.power_overlay == OVERLAY_BEST_PERFORMANCE
+        assert seen[-1] == OVERLAY_BEST_PERFORMANCE
+        tuning = getattr(h.window.page("performance"), "cpu_tuning_card", None)
+        if tuning is not None:
+            assert not tuning.overlay_hint.isHidden()
+            assert "Best performance" in tuning.overlay_hint.text()
+        # external change picked up when the page is shown
+        plans._overlay = OVERLAY_BALANCED
+        h.window.page("performance").on_shown()
+        assert card.overlay_buttons[OVERLAY_BALANCED].isChecked()
+        if tuning is not None:
+            assert tuning.overlay_hint.isHidden()
+
+        def fail(guid):
+            raise PowerPlanError("denied")
+        plans.set_overlay = fail
+        card.overlay_buttons[OVERLAY_BEST_EFFICIENCY].click()
+        assert errors == ["Power mode: denied"]
+        assert card.overlay_buttons[OVERLAY_BALANCED].isChecked()   # snapped back
+    finally:
+        _close(h)
+
+
+def test_tuning_card_overlay_hint_direct(app):
+    from msi_laptop_control_center.ui.widgets.cpu_tuning_card import ProcessorTuningCard
+    h = _build(app, None, MockPowerPlans())
+    try:
+        card = ProcessorTuningCard(h.controller)
+        assert card.overlay_hint.isHidden()
+        card.set_overlay(OVERLAY_BEST_EFFICIENCY)
+        assert not card.overlay_hint.isHidden()
+        assert card.overlay_hint.text().startswith("Windows power mode 'Best power efficiency' overrides")
+        card.set_overlay(None)
+        assert card.overlay_hint.isHidden()
+        card.deleteLater()
     finally:
         _close(h)

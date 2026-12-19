@@ -111,6 +111,9 @@ class MockBackend(Backend):
         assert m.factory_curve is not None
         self._caps = capabilities_from_map(m, can_write=True, model="Katana 15 B13VGK (mock)")
         self._factory = m.factory_curve
+        # Both inputs are fixed for the backend's lifetime, so build the SILENT curve once
+        # instead of on every 0.25 s simulation step.
+        self._silent = _silent_curve(self._factory, self._caps.max_fan_pct)
         self._lock = threading.RLock()
         self._rng = random.Random(seed)
         self._auto = auto_advance
@@ -223,7 +226,7 @@ class MockBackend(Backend):
         if s.fan_mode is FanMode.ADVANCED and s.fan_curve is not None:
             return s.fan_curve
         if s.fan_mode is FanMode.SILENT:
-            return _silent_curve(self._factory, self._caps.max_fan_pct)
+            return self._silent
         return self._factory
 
     def _advance_locked(self, seconds: float) -> None:

@@ -137,6 +137,8 @@ _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 # SYSTEM_PROCESS_INFORMATION (x64) offsets
 _OFF_CREATE, _OFF_USER, _OFF_KERNEL = 32, 40, 48
 _OFF_NAME_LEN, _OFF_NAME_BUF, _OFF_PID = 56, 64, 80
+# NextEntryOffset, CreateTime, UserTime, KernelTime, UniqueProcessId in one unpack per entry
+_ENTRY = struct.Struct(f"<I{_OFF_CREATE - 4}xqqq{_OFF_PID - _OFF_KERNEL - 8}xQ")
 
 
 class ProcessCpuTop:
@@ -174,19 +176,19 @@ class ProcessCpuTop:
         now = self._clock()
         base = ctypes.addressof(self._buf)
         unpack = struct.unpack_from
+        entry = _ENTRY.unpack_from
         cur: dict[tuple[int, int], int] = {}
         prev, dt = self._prev, (None if self._prev_t is None else now - self._prev_t)
+        prev_get = prev.get
         best_delta, best_off, best_pid = 0, -1, 0
         off = 0
         while True:
-            nxt, = unpack("<I", mv, off)
-            create, user, kernel = unpack("<qqq", mv, off + _OFF_CREATE)
-            pid, = unpack("<Q", mv, off + _OFF_PID)
+            nxt, create, user, kernel, pid = entry(mv, off)
             if pid > 4:  # skip Idle (0) and System (4)
                 key = (pid, create)
                 total = user + kernel
                 cur[key] = total
-                old = prev.get(key)
+                old = prev_get(key)
                 if old is not None and total - old > best_delta:
                     best_delta, best_off, best_pid = total - old, off, pid
             if nxt == 0:

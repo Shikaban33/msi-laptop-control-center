@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from ...telemetry import Snapshot
 from ..controller import Controller
@@ -38,7 +38,15 @@ class Page(QScrollArea):
             s.setObjectName("PageSubtitle")
             s.setWordWrap(True)
             head.addWidget(s)
-        self.layout_.addLayout(head)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addLayout(head, 1)
+        #: Small page-level actions, top-right of the header (e.g. the dashboard's overlay button).
+        self.header_actions = QHBoxLayout()
+        self.header_actions.setSpacing(8)
+        top.addLayout(self.header_actions, 0)
+        top.setAlignment(self.header_actions, Qt.AlignmentFlag.AlignTop)
+        self.layout_.addLayout(top)
         self.banner: Banner | None = None
         if self.writes_page:
             self.banner = Banner("", action="Open Settings")

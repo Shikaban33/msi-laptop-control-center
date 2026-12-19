@@ -135,6 +135,7 @@ class MainWindow(QMainWindow):
 
         self.toast = Toast(root)
         controller.error.connect(lambda msg: self.toast.show_message(msg, "error"))
+        controller.info.connect(lambda msg: self.toast.show_message(msg, "info"))
         controller.snapshot.connect(self._on_snapshot)
         controller.writable_changed.connect(lambda _w: self._update_status())
         controller.busy_changed.connect(lambda _b: self._update_status())

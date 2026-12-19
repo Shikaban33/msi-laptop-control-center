@@ -16,8 +16,8 @@ def test_config_dir_from_env(config_dir):
 def test_missing_file_gives_defaults(config_dir):
     s = config.load()
     assert s == DEFAULT_SETTINGS
-    s["profiles"]["x"] = {}                       # deep copy: defaults are never mutated
-    assert DEFAULT_SETTINGS["profiles"] == {}
+    s["custom_presets"]["x"] = {}                 # deep copy: defaults are never mutated
+    assert DEFAULT_SETTINGS["custom_presets"] == {}
 
 
 def test_roundtrip(config_dir):
@@ -37,7 +37,7 @@ def test_invalid_values_dropped_with_log(config_dir, caplog):
         "start_minimized": 1,             # int is not bool
         "gpu_policy": "off",              # valid
         "bogus": 1,                       # unknown
-        "auto_profile_ac": "Missing",     # unknown profile
+        "auto_preset_ac": "custom:Missing",   # unknown preset
     }))
     with caplog.at_level(logging.WARNING, logger="msi_laptop_control_center.config"):
         s = config.load()
@@ -47,23 +47,27 @@ def test_invalid_values_dropped_with_log(config_dir, caplog):
     assert s["start_minimized"] is False
     assert s["gpu_policy"] == "off"
     assert "bogus" not in s
-    assert s["auto_profile_ac"] == ""
+    assert s["auto_preset_ac"] == ""
     text = caplog.text
-    for key in ("refresh_ms", "temp_unit", "hw_writes_enabled", "bogus", "auto_profile_ac"):
+    for key in ("refresh_ms", "temp_unit", "hw_writes_enabled", "bogus", "auto_preset_ac"):
         assert key in text
 
 
-def test_invalid_profiles_dropped(config_dir):
+def test_invalid_custom_presets_dropped(config_dir):
     config_dir.mkdir()
-    good = {"shift_mode": "silent", "fan_mode": "auto", "cooler_boost": False, "curve": None}
-    (config_dir / "settings.json").write_text(json.dumps({"profiles": {
+    good = {"shift_mode": "silent", "fan_mode": "auto", "cooler_boost": False, "curve": None, "max_p": 40}
+    (config_dir / "settings.json").write_text(json.dumps({"custom_presets": {
         "Quiet": good,
         "Broken": {"shift_mode": "warp"},
         "BadCurve": {"fan_mode": "advanced", "curve": {"cpu": [[50, 999]], "gpu": [[50, 50]]}},
-    }, "auto_profile_battery": "Quiet"}))
+        "BadCap": {"max_p": 101},
+        "eco": {},                                   # built-in name
+    }, "auto_preset_battery": "custom:Quiet", "active_preset": "custom:Broken"}))
     s = config.load()
-    assert list(s["profiles"]) == ["Quiet"]
-    assert s["auto_profile_battery"] == "Quiet"
+    assert list(s["custom_presets"]) == ["Quiet"]
+    assert s["custom_presets"]["Quiet"]["max_p"] == 40 and s["custom_presets"]["Quiet"]["epp"] is None
+    assert s["auto_preset_battery"] == "custom:Quiet"
+    assert s["active_preset"] == ""
 
 
 def test_corrupted_file_backed_up(config_dir, caplog):
@@ -147,8 +151,8 @@ def test_review_truncated_json_and_wrong_types(config_dir):
     assert config.load() == DEFAULT_SETTINGS      # corrupted file -> defaults
     (config_dir / "settings.json").write_text(json.dumps(
         {"hw_writes_enabled": "no", "last_shift_mode": "turbo",
-         "experimental_curve_writes": 1, "refresh_ms": "1000", "profiles": [],
-         "auto_profile_ac": "ghost", "evil": {"x": 1}}), encoding="utf-8")
+         "experimental_curve_writes": 1, "refresh_ms": "1000", "custom_presets": [],
+         "auto_preset_ac": "ghost", "evil": {"x": 1}}), encoding="utf-8")
     s = config.load()
     assert s == DEFAULT_SETTINGS          # wrong types / unknown values fall back to defaults
 

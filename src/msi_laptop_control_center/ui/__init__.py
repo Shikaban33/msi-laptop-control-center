@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from ..powerplan import PowerPlans
     from .controller import CollectorFactory, Controller
     from .main_window import MainWindow
+    from .overlay import OverlayManager
     from .tray import Tray
 
 __all__ = ["UiHandles", "build", "run"]
@@ -33,6 +34,7 @@ class UiHandles:
     controller: Controller
     window: MainWindow
     tray: Tray
+    overlay: OverlayManager | None = None
 
 
 def build(
@@ -61,6 +63,7 @@ def build(
     from . import icons, theme
     from .controller import Controller
     from .main_window import MainWindow
+    from .overlay import OverlayManager
     from .tray import Tray
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -88,10 +91,14 @@ def build(
     window.tray = tray
     # With a tray the app must survive the window being hidden; quitting goes through Quit/close.
     app.setQuitOnLastWindowClosed(not tray.available)
+    # Stats overlay (restored from settings["overlay"]["enabled"]); hidden before telemetry stops.
+    overlay = OverlayManager(controller)
+    controller.overlay = overlay
+    app.aboutToQuit.connect(overlay.shutdown)
     app.aboutToQuit.connect(controller.shutdown)
     if start:
         controller.start(poll=poll)
-    return UiHandles(app, controller, window, tray)
+    return UiHandles(app, controller, window, tray, overlay)
 
 
 def run(
@@ -116,6 +123,8 @@ def run(
         else:
             h.window.show()
         code = h.app.exec()
+        if h.overlay is not None:
+            h.overlay.shutdown()
         h.controller.shutdown()
         h.tray.hide()
         return code

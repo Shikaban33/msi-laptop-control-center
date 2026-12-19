@@ -204,7 +204,7 @@ def test_fan_mode_curve_boost_battery(backend):
     assert ec.mem[0xD4] == 0x8D
     assert list(ec.mem[0x72:0x79]) == [30, 40, 50, 60, 70, 80, 100]
     assert list(ec.mem[0x6A:0x70]) == [50, 60, 70, 80, 85, 90]
-    assert list(ec.mem[0x7A:0x80]) == [47, 57, 67, 77, 82, 87]
+    assert list(ec.mem[0x7A:0x80]) == [0, 0, 0, 0, 0, 0]   # hysteresis step registers are never written
     assert list(ec.mem[0x8A:0x91]) == [30, 40, 50, 60, 70, 80, 100]
     assert b.get_state().fan_curve.cpu == pts
     b.set_cooler_boost(True)

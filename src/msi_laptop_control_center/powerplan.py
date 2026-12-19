@@ -4,6 +4,19 @@
 ``PowerEnumerate`` / ``PowerReadFriendlyName`` / ``PowerGetActiveScheme`` / ``PowerSetActiveScheme``.
 Switching the active plan is a normal per-user operation in Windows and needs no elevation.
 
+Windows 11 "Power mode" (Settings > System > Power, the old battery slider) is a separate layer: an
+*overlay* scheme applied on top of Balanced (or a plan derived from it). Overlays override EPP, the
+heterogeneous (P/E-core) scheduling policies, core parking etc., but not boost mode or max processor
+state. They are read/set with the undocumented powrprof exports ``PowerGetEffectiveOverlayScheme(GUID*)``
+/ ``PowerGetActualOverlayScheme(GUID*)`` / ``PowerSetActiveOverlayScheme(GUID)`` (GUID passed *by value*,
+as in the community tool AaronKelley/PowerMode: ``uint PowerSetActiveOverlayScheme(Guid)``).
+``PowerSetActiveOverlayScheme`` sets the mode for the *current* power source only (like the Settings
+page): the per-source choices are stored in the HKLM key
+``SYSTEM/CurrentControlSet/Control/Power/User/PowerSchemes`` (values ``ActiveOverlayAcPowerScheme`` /
+``ActiveOverlayDcPowerScheme``). Setting the other
+source would mean writing that value (admin) or calling again after the source changes; this module
+does neither.
+
 `MockPowerPlans` keeps the plans in memory; it is used with the mock backend so demo runs and tests
 never change the real system.
 """
@@ -12,6 +25,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -23,6 +37,16 @@ log = logging.getLogger(__name__)
 BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
 HIGH_PERFORMANCE = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 POWER_SAVER = "a1841308-3540-4fab-bc81-82c43e8d0f3c"
+
+# Windows 11 power mode overlay GUIDs (Settings > System > Power > Power mode).
+OVERLAY_BEST_EFFICIENCY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+OVERLAY_BALANCED = "00000000-0000-0000-0000-000000000000"
+OVERLAY_BEST_PERFORMANCE = "ded574b5-45a0-4f42-8737-46345c09c238"
+OVERLAY_NAMES: dict[str, str] = {
+    OVERLAY_BEST_EFFICIENCY: "Best power efficiency",
+    OVERLAY_BALANCED: "Balanced",
+    OVERLAY_BEST_PERFORMANCE: "Best performance",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +77,27 @@ class PowerPlans(ABC):
     def set_active(self, guid: str) -> None:
         """Activate the plan; raises PowerPlanError on failure or an unknown GUID."""
 
+    #: True when the Windows 11 power mode overlay can be read and set.
+    supports_overlay: bool = False
+
     def open_settings(self) -> None:
         raise PowerPlanError("opening Power Options is not available")
+
+    def overlay(self) -> str | None:
+        """GUID of the effective power mode overlay (see OVERLAY_NAMES), None if unknown/unsupported."""
+        return None
+
+    def set_overlay(self, guid: str) -> None:
+        """Set the power mode overlay for the *current* power source (AC or battery); raises
+        PowerPlanError on failure, an unknown GUID or when unsupported."""
+        raise PowerPlanError("power mode is not supported")
+
+
+def _check_overlay(guid: str) -> str:
+    guid = normalize_guid(guid)
+    if guid not in OVERLAY_NAMES:
+        raise PowerPlanError(f"unknown power mode {guid}")
+    return guid
 
 
 class MockPowerPlans(PowerPlans):
@@ -68,6 +111,10 @@ class MockPowerPlans(PowerPlans):
         )
         self._active = active or self._plans[0].guid
         self.set_calls: list[str] = []
+        self._overlay = OVERLAY_BALANCED
+        self.overlay_set_calls: list[str] = []
+
+    supports_overlay = True
 
     def list(self) -> tuple[PowerPlan, ...]:
         return self._plans
@@ -81,6 +128,14 @@ class MockPowerPlans(PowerPlans):
             raise PowerPlanError(f"unknown power plan {guid}")
         self.set_calls.append(guid)
         self._active = guid
+
+    def overlay(self) -> str | None:
+        return self._overlay
+
+    def set_overlay(self, guid: str) -> None:
+        guid = _check_overlay(guid)
+        self.overlay_set_calls.append(guid)
+        self._overlay = guid
 
 
 def normalize_guid(guid: str) -> str:
@@ -122,6 +177,23 @@ class WindowsPowerPlans(PowerPlans):
             kernel32 = ctypes.WinDLL("kernel32.dll")
         self._pp = powrprof
         self._k32 = kernel32
+        self._list_cache: tuple[float, tuple[PowerPlan, ...]] | None = None   # (monotonic time, plans)
+        self.supports_overlay = self._setup_overlay()
+
+    def _setup_overlay(self) -> bool:
+        """Look up the undocumented overlay exports (Windows 10 1709+); False when any is missing."""
+        ct = self._ct
+        try:
+            get = self._pp.PowerGetEffectiveOverlayScheme
+            set_ = self._pp.PowerSetActiveOverlayScheme
+        except AttributeError:
+            return False
+        if isinstance(set_, ct._CFuncPtr):   # real DLL (not a test fake): declare the prototypes
+            get.argtypes = [ct.POINTER(self._GUID)]
+            get.restype = ct.c_ulong
+            set_.argtypes = [self._GUID]     # GUID passed by value (x64: hidden pointer, ctypes handles it)
+            set_.restype = ct.c_ulong
+        return True
 
     # -- GUID helpers
     def _to_guid(self, guid: str) -> Any:
@@ -132,8 +204,23 @@ class WindowsPowerPlans(PowerPlans):
     def _from_guid(self, g: Any) -> str:
         return str(uuid.UUID(bytes_le=bytes(self._ct.string_at(self._ct.byref(g), 16))))
 
+    #: How long (seconds) a `list()` result is reused. ``PowerEnumerate`` re-scans every scheme key in
+    #: the registry on *each* index, so one listing can take 100+ ms on a machine with many (even
+    #: invalid) leftover plans. The app often asks several times in a row (startup, window shown, page
+    #: shown, plan switch + re-read); this only merges such bursts. The active plan is never cached.
+    LIST_CACHE_S: float = 2.0
+
     # -- API
     def list(self) -> tuple[PowerPlan, ...]:
+        now = time.monotonic()
+        cached = self._list_cache
+        if cached is not None and 0 <= now - cached[0] < self.LIST_CACHE_S:
+            return cached[1]
+        plans = self._enumerate()
+        self._list_cache = (time.monotonic(), plans)
+        return plans
+
+    def _enumerate(self) -> tuple[PowerPlan, ...]:
         ct = self._ct
         plans: list[PowerPlan] = []
         index = 0
@@ -177,12 +264,42 @@ class WindowsPowerPlans(PowerPlans):
     def set_active(self, guid: str) -> None:
         guid = normalize_guid(guid)
         if guid not in {p.guid for p in self.list()}:
-            raise PowerPlanError(f"unknown power plan {guid}")
+            # Not in the (possibly cached) list: enumerate again before rejecting, so a plan created
+            # moments ago outside the app is still accepted.
+            self._list_cache = None
+            if guid not in {p.guid for p in self.list()}:
+                raise PowerPlanError(f"unknown power plan {guid}")
         g = self._to_guid(guid)
         rc = self._pp.PowerSetActiveScheme(None, self._ct.byref(g))
         if rc != ERROR_SUCCESS:
             raise PowerPlanError(f"PowerSetActiveScheme failed (error {rc})")
         log.info("Windows power plan set to %s", guid)
+
+    def overlay(self) -> str | None:
+        if not self.supports_overlay:
+            return None
+        g = self._GUID()
+        try:
+            rc = self._pp.PowerGetEffectiveOverlayScheme(self._ct.byref(g))
+        except OSError as e:
+            log.warning("PowerGetEffectiveOverlayScheme failed: %s", e)
+            return None
+        if rc != ERROR_SUCCESS:
+            log.warning("PowerGetEffectiveOverlayScheme failed (error %s)", rc)
+            return None
+        return self._from_guid(g)
+
+    def set_overlay(self, guid: str) -> None:
+        if not self.supports_overlay:
+            raise PowerPlanError("power mode is not supported on this Windows version")
+        guid = _check_overlay(guid)
+        try:
+            rc = self._pp.PowerSetActiveOverlayScheme(self._to_guid(guid))   # GUID by value
+        except OSError as e:
+            raise PowerPlanError(f"PowerSetActiveOverlayScheme failed: {e}") from e
+        if rc != ERROR_SUCCESS:
+            raise PowerPlanError(f"PowerSetActiveOverlayScheme failed (error {rc})")
+        log.info("Windows power mode set to %s (%s)", OVERLAY_NAMES[guid], guid)
 
     def open_settings(self) -> None:
         import subprocess

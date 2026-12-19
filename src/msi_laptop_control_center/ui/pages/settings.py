@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtWidgets import QComboBox, QFormLayout, QLabel, QMessageBox, QWidget
+from PySide6.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QWidget
 
 from ...hw.base import HwState
 from ...telemetry import GpuPolicy
 from ..controller import REFRESH_CHOICES_MS, Controller
+from ..overlay import OverlaySettingsDialog, set_overlay_enabled
 from ..widgets.common import Card, ToggleSwitch, row
 from .base import Page
 
@@ -93,6 +94,23 @@ class SettingsPage(Page):
             win.body.addWidget(row("Start with Windows", self.autostart,
                                    "Starts minimized in the tray at logon, as administrator, without a UAC "
                                    "prompt (Task Scheduler). Restores your performance mode."))
+        # Stats overlay: on/off + customise (also the way out of click-through mode)
+        ov = QWidget()
+        ov_lay = QHBoxLayout(ov)
+        ov_lay.setContentsMargins(0, 0, 0, 0)
+        ov_lay.setSpacing(12)
+        self.overlay_customize = QPushButton("Customize…")
+        self.overlay_customize.clicked.connect(self.open_overlay_settings)
+        ov_lay.addWidget(self.overlay_customize)
+        self.overlay_toggle = ToggleSwitch()
+        self.overlay_toggle.setChecked(s["overlay"]["enabled"])
+        self.overlay_toggle.toggled.connect(lambda on: set_overlay_enabled(controller, on))
+        ov_lay.addWidget(self.overlay_toggle)
+        win.body.addWidget(row("Stats overlay", ov,
+                               "Small always-on-top window with live stats for borderless/windowed games (no FPS). "
+                               "Drag to move, right-click for options. If click-through is on, change it here or "
+                               "from the tray menu."))
+        self._overlay_dialog: OverlaySettingsDialog | None = None
         self.layout_.addWidget(win)
 
         # --- safety ---------------------------------------------------------------------------
@@ -186,7 +204,19 @@ class SettingsPage(Page):
                 sw.blockSignals(True)
                 sw.setChecked(s[key])
                 sw.blockSignals(False)
+        if self.overlay_toggle.isChecked() != s["overlay"]["enabled"]:
+            self.overlay_toggle.blockSignals(True)
+            self.overlay_toggle.setChecked(s["overlay"]["enabled"])
+            self.overlay_toggle.blockSignals(False)
         self._update_write_label()
+
+    def open_overlay_settings(self) -> OverlaySettingsDialog:
+        if self.c.overlay is not None:
+            return self.c.overlay.open_settings()
+        if self._overlay_dialog is None:   # no manager (bare controller in tests): standalone dialog
+            self._overlay_dialog = OverlaySettingsDialog(self.c, self)
+        self._overlay_dialog.show()
+        return self._overlay_dialog
 
     def _update_write_label(self) -> None:
         c = self.c

@@ -7,7 +7,7 @@ UV ?= uv
 PY := $(UV) run python
 
 .DEFAULT_GOAL := help
-.PHONY: help sync run run-admin run-mock test lint fmt check build clean profile-startup
+.PHONY: help sync run run-admin run-mock test lint fmt check build clean clean-builds profile-startup
 
 help:
 	@echo MSI Laptop Control Center - make targets
@@ -19,8 +19,9 @@ help:
 	@echo make lint: ruff lint
 	@echo make fmt: ruff autofix: import order and safe fixes
 	@echo make check: lint + byte-compile + tests
-	@echo make build: PyInstaller onedir build into dist/MSILaptopControlCenter
-	@echo make clean: remove build output and caches
+	@echo make build: new versioned build in dist/MSILaptopControlCenter-VERSION-bN - earlier builds are kept
+	@echo make clean: remove temporary build files and caches - keeps the builds in dist
+	@echo make clean-builds: also DELETE every build in dist
 	@echo make profile-startup: measure cold start with -X importtime - mock, offscreen
 
 sync:
@@ -49,11 +50,13 @@ check: lint
 	$(UV) run pytest -q
 
 build:
-	$(UV) run pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/msi_laptop_control_center.spec
-	$(PY) tools/dist_size.py dist/MSILaptopControlCenter
+	$(PY) tools/build.py
 
 clean:
 	$(PY) tools/clean.py
+
+clean-builds:
+	$(PY) tools/clean.py --builds
 
 profile-startup:
 	$(PY) tools/profile_startup.py 5

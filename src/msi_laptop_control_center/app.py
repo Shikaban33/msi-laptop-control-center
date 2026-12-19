@@ -590,9 +590,6 @@ def main(
     handles: UiHandles | None = None
     prev_sigint: Any = None
     try:
-        settings = store.load()
-        name = resolve_backend_name(args)
-
         from PySide6.QtCore import QObject, QTimer, Signal
         from PySide6.QtWidgets import QApplication
 
@@ -625,6 +622,10 @@ def main(
                                      "MSILaptopControlCenter / python in Task Manager and start it again.")
             return 0
 
+        # Only the primary instance reads (and may rewrite) the settings file; a second launch exits
+        # above without importing the UI modules that settings defaults pull in.
+        settings = store.load()
+        name = resolve_backend_name(args)
         backend, choice = open_backend(name, settings, backend_factory or default_backend_factory,
                                        ask_fallback or _ask_fallback_dialog)
         if choice == "admin":
@@ -652,11 +653,11 @@ def main(
             log.warning("Experimental fan curve writes are enabled in settings")
 
         from . import ui
-        from .profiles import ProfileManager
+        from .presets import PresetManager
 
         handles = ui.build(backend, settings, collector_factory=collector_factory,
                            on_settings_changed=store.schedule, start=False)
-        handles.controller.profiles = ProfileManager(handles.controller)
+        handles.controller.presets = PresetManager(handles.controller)
         if backend.name != "mock" and sys.platform == "win32":
             from .autostart import Autostart
             handles.controller.autostart = Autostart()
@@ -689,6 +690,8 @@ def main(
         if prev_sigint is not None:
             signal.signal(signal.SIGINT, prev_sigint)
         if handles is not None:
+            if handles.overlay is not None:
+                handles.overlay.shutdown()
             handles.controller.shutdown()   # stop telemetry and wait for writes before closing
             handles.tray.hide()
             handles.window.deleteLater()

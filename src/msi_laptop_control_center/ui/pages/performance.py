@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...hw.base import HwState, ShiftMode
-from ...powerplan import PowerPlan
+from ...powerplan import OVERLAY_BALANCED, OVERLAY_BEST_EFFICIENCY, OVERLAY_BEST_PERFORMANCE, OVERLAY_NAMES, PowerPlan
 from ...telemetry import Snapshot
 from .. import fmt, icons, theme
 from ..controller import Controller
@@ -66,6 +66,48 @@ class PowerPlanCard(Card):
         self._buttons_row.addWidget(self.empty)
         controller.power_plans_changed.connect(self.set_plans)
         self.set_plans(controller.power_plans, controller.active_power_plan)
+        self.overlay_buttons: dict[str, QPushButton] = {}
+        if controller.has_power_overlay:
+            self._build_overlay_row()
+
+    def _build_overlay_row(self) -> None:
+        """Windows 11 Settings > Power mode (overlay on the Balanced plan; current power source only)."""
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        label = QLabel("Power mode")
+        label.setObjectName("Muted")
+        label.setToolTip("Windows 11 power mode (Settings > System > Power) for the current power source "
+                         "(charger or battery). Applies on top of the Balanced plan.")
+        row.addWidget(label)
+        self.overlay_group = QButtonGroup(self)
+        self.overlay_group.setExclusive(True)
+        for guid in (OVERLAY_BEST_EFFICIENCY, OVERLAY_BALANCED, OVERLAY_BEST_PERFORMANCE):
+            b = QPushButton(OVERLAY_NAMES[guid])
+            b.setObjectName("Segment")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setAccessibleName(f"{OVERLAY_NAMES[guid]} power mode")
+            b.clicked.connect(lambda _=False, g=guid: self._choose_overlay(g))
+            self.overlay_group.addButton(b)
+            self.overlay_buttons[guid] = b
+            row.addWidget(b)
+        row.addStretch(1)
+        self.body.addLayout(row)
+        self.c.power_overlay_changed.connect(self.set_overlay)
+        self.set_overlay(self.c.power_overlay)
+
+    def set_overlay(self, guid: str | None) -> None:
+        b = self.overlay_buttons.get(guid) if guid else None
+        if b is not None:
+            b.setChecked(True)
+        elif (checked := self.overlay_group.checkedButton()) is not None:
+            self.overlay_group.setExclusive(False)
+            checked.setChecked(False)
+            self.overlay_group.setExclusive(True)
+
+    def _choose_overlay(self, guid: str) -> None:
+        if guid != self.c.power_overlay:
+            self.c.set_power_overlay(guid)
 
     def set_plans(self, plans: tuple[PowerPlan, ...], active: str | None) -> None:
         if plans != self._plans:
@@ -133,6 +175,7 @@ class ModeCard(QAbstractButton):
         self._text = QColor(theme.TEXT)
         self._muted = QColor(theme.MUTED)
         self._faint = QColor(theme.FAINT)
+        self._dot = QBrush(QColor(theme.ACCENT))
         self._hover = False
 
     def sizeHint(self) -> QSize:
@@ -164,7 +207,7 @@ class ModeCard(QAbstractButton):
         p.drawText(QRectF(18, 86, r.width() - 30, r.height() - 92), Qt.TextFlag.TextWordWrap, self._desc)
         if on:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(QColor(theme.ACCENT)))
+            p.setBrush(self._dot)
             p.drawEllipse(QRectF(r.right() - 24, 18, 10, 10))
 
 
@@ -174,6 +217,12 @@ class PerformancePage(Page):
     def __init__(self, controller: Controller, parent: QWidget | None = None) -> None:
         super().__init__(controller, "Performance", "Choose how much power the CPU and GPU may draw", parent)
         caps = controller.capabilities
+        # One-click presets, built-in and custom (power plan + power mode + processor + MSI mode + fans +
+        # Cooler Boost), always the first card
+        from ..widgets.presets_card import PresetsCard
+        self.presets_card = PresetsCard(controller)
+        self.layout_.addWidget(self.presets_card)
+
         modes_card = Card("Performance mode")
         row = QHBoxLayout()
         row.setSpacing(14)
@@ -244,13 +293,6 @@ class PerformancePage(Page):
             from ..widgets.cpu_tuning_card import ProcessorTuningCard
             self.cpu_tuning_card = ProcessorTuningCard(controller)
             self.layout_.addWidget(self.cpu_tuning_card)
-
-        # Profiles (only when the app layer attached a ProfileManager)
-        self.profiles_card = None
-        if controller.profiles is not None:
-            from ..widgets.profiles_card import ProfilesCard
-            self.profiles_card = ProfilesCard(controller, controller.profiles)
-            self.layout_.addWidget(self.profiles_card)
 
         # Live readout
         live = Card("Right now")
