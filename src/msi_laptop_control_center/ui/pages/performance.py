@@ -238,6 +238,13 @@ class PerformancePage(Page):
             self.power_plan_card = PowerPlanCard(controller)
             self.layout_.addWidget(self.power_plan_card)
 
+        # Processor tuning (Windows power plan settings: also not gated by hardware writes)
+        self.cpu_tuning_card = None
+        if controller.has_cpu_tuning:
+            from ..widgets.cpu_tuning_card import ProcessorTuningCard
+            self.cpu_tuning_card = ProcessorTuningCard(controller)
+            self.layout_.addWidget(self.cpu_tuning_card)
+
         # Profiles (only when the app layer attached a ProfileManager)
         self.profiles_card = None
         if controller.profiles is not None:
@@ -293,6 +300,7 @@ class PerformancePage(Page):
     def on_shown(self) -> None:
         super().on_shown()
         self.c.refresh_power_plans()   # the plan may have been changed outside the app
+        self.c.refresh_cpu_tuning()
 
     def on_snapshot(self, s: Snapshot) -> None:
         u = self.c.temp_unit

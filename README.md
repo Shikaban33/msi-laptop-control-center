@@ -8,12 +8,18 @@ through MSI's own firmware (WMI/EC) interface and the Windows power API.
 ## Features
 
 - **Dashboard**: CPU/GPU temperature and fan gauges, 2-minute graphs (plotted by timestamp), CPU/GPU load,
-  clocks, VRAM, GPU power, RAM, disk, network, battery, top process.
+  clocks, VRAM, GPU power, RAM, disk, network, battery, top process, and a **Cores** view with one live
+  load bar per logical CPU, grouped into P-cores and E-cores (hover for per-core %).
 - **Performance**: Eco / Silent / Balanced / Performance modes, Cooler Boost, and **profiles** (mode +
   fan mode/curve + Cooler Boost) with optional automatic switching when the charger is plugged in or removed.
   The last mode you chose is **remembered and re-applied at startup**, so it survives reboots without MSI Center.
 - **Windows power plan**: a card on the Performance page with one button per plan (Balanced, High
   performance, ...) and **Power Options…**, which opens the Control Panel page.
+- **Processor tuning** (Performance page): presets **Coolest / Cooler / Full speed** plus manual turbo boost,
+  P-core / E-core max speed, energy preference and core preference. These are settings of the active Windows
+  power plan (charger and battery); the originals are saved before the first change and **Restore original**
+  writes them back. A warning appears when the E-cores are capped below 100 % (that pushes work onto the
+  hotter P-cores); every preset sets both core types back to 100 %.
 - **Fans**: Auto / Silent / Advanced fan modes and a draggable fan-curve editor (curve writes experimental).
 - **Battery & device**: charge limit (e.g. 80 % for longevity), webcam and Fn/Win swap toggles.
 - **Tray**: temperatures in the tooltip, quick mode switch, a **Power plan** submenu, Cooler Boost, quit.
@@ -50,7 +56,9 @@ through MSI's own firmware (WMI/EC) interface and the Windows power API.
   changed. The performance mode stays as it is.
 - **The Windows power plan** is switched through `powrprof.dll` (no `powercfg` subprocess). It is an
   ordinary Windows user setting, so it is not gated by the hardware-writes switch. With the mock backend
-  an in-memory plan list is used and the real plan is never changed.
+  an in-memory plan list is used and the real plan is never changed. **Processor tuning** works the same way
+  (`PowerWriteACValueIndex`/`PowerWriteDCValueIndex` on the active plan, then `PowerSetActiveScheme`), only on
+  user action; the mock backend uses in-memory values.
 - **Always runs as administrator.** Windows denies non-elevated access to `MSI_ACPI`
   (WBEM_E_ACCESS_DENIED), so the built exe has a `requireAdministrator` manifest (one UAC prompt per manual
   start), and running from source relaunches itself elevated for the real backend. `--mock` never elevates;
@@ -152,6 +160,8 @@ src/msi_laptop_control_center/
   config.py             settings.json load/validate/atomic+debounced save, one-time migration of old settings
   profiles.py           named profiles + AC/battery auto-switch (applied via the Controller)
   powerplan.py          Windows power plans via powrprof.dll (ctypes); in-memory mock for the mock backend
+  cputune.py            CPU topology (P/E cores via GetLogicalProcessorInformationEx) and processor power
+                        settings of the active plan (presets, backup/restore); mocks for the mock backend
   autostart.py          Start with Windows: Task Scheduler logon task (highest privileges, --minimized)
   hw/                   Backend contract (base.py), MsiWmiBackend (WMI -> EC), MockBackend,
                         NullBackend (telemetry-only fallback), EC maps, safety validation
@@ -168,7 +178,7 @@ tests/                  pytest: mock backend, fakes (tests/fakes.py), offscreen 
 Data flow: `TelemetryPoller` (worker thread) → `Snapshot` signal → `Controller` → visible page / tray.
 User actions → `Controller` → one background worker → `Backend` (safety-checked) → state re-read →
 `state_changed`. Power plan changes go from the `Controller` straight to `powerplan` (fast local calls)
-→ `power_plans_changed`. Settings changes → `settings_changed` → `config.SettingsStore` (500 ms debounce).
+→ `power_plans_changed`; processor tuning likewise goes to `cputune` → `cpu_tuning_changed`. Settings changes → `settings_changed` → `config.SettingsStore` (500 ms debounce).
 See `ARCHITECTURE.md` for rules and performance targets.
 
 ## Troubleshooting

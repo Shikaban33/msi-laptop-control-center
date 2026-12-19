@@ -22,7 +22,7 @@ Stack: Python 3.12, PySide6-Essentials, psutil, managed with **uv** and driven w
    user-requested features: their system calls happen only at runtime on the real backend (power plan switch and
    startup task create/delete only on user action). Tests never elevate (`main()` defaults to `auto_elevate=False`), and use
    injected fakes (`Autostart(runner=...)`, `WindowsPowerPlans(powrprof=..., kernel32=...)`,
-   `MockPowerPlans`). No registry writes; no network calls at runtime.
+   `MockPowerPlans`, `WindowsProcessorTuning(powrprof=..., kernel32=...)`, `MockProcessorTuning`). No registry writes; no network calls at runtime.
 
 ## Layout (src/msi_laptop_control_center/)
 
@@ -34,6 +34,7 @@ Stack: Python 3.12, PySide6-Essentials, psutil, managed with **uv** and driven w
 | `ui/` (`main_window.py`, `pages/`, `widgets/`, `theme.py`, `tray.py`) | Agent 3: UI | PySide6 interface |
 | `app.py`, `__main__.py`, `config.py`, `profiles.py`, `Makefile`, packaging, `tests/` overall | Agent 4: integration | Wiring, elevation, persistence (incl. one-time copy from `%APPDATA%\MSIControlCenter`), packaging, final QA |
 | `powerplan.py` (`PowerPlans`, `WindowsPowerPlans` via powrprof.dll/ctypes, `MockPowerPlans`, `create_power_plans`) | Agent 4: integration | Windows power plan list/switch, Power Options; used by the Performance page card and the tray submenu |
+| `cputune.py` (`CpuTopology`/`read_topology` via kernel32 `GetLogicalProcessorInformationEx`, `ProcessorTuning`, `WindowsProcessorTuning` via powrprof, `MockProcessorTuning`, presets, `create_cpu_tuning`/`create_cpu_topology`) | Agent 4: integration | Per-core layout for the dashboard Cores view; processor settings of the active power plan (turbo, max state per efficiency class, EPP, scheduling policy) for the Performance page Processor tuning card. Originals saved in `cpu_tuning_backup` before the first change. Writes only on user action; tests use fakes (`WindowsProcessorTuning(powrprof=..., kernel32=...)`, `read_topology(kernel32=...)`) |
 | `autostart.py` (`Autostart`, task XML) | Agent 4: integration | Start with Windows: Task Scheduler logon task, highest privileges, 10 s delay, `--minimized`; `schtasks` via an injectable runner |
 | `hw/null.py` (`NullBackend`), `ui/widgets/profiles_card.py`, `tools/`, `packaging/` | Agent 4: integration | Telemetry-only fallback, profiles UI, dev tools, PyInstaller spec |
 

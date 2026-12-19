@@ -91,8 +91,20 @@ def _check_shift_mode(v: Any) -> bool:
     return v in ("", "eco", "silent", "balanced", "performance")
 
 
+def _check_fan_mode(v: Any) -> bool:
+    return v in ("", "auto", "silent", "basic", "advanced")
+
+
+def _check_fan_curve(v: Any) -> bool:
+    if not v:
+        return True
+    from .ui.controller import curve_from_json
+    return curve_from_json(v) is not None
+
+
 _CHECKS = {"refresh_ms": _check_refresh, "gpu_policy": _check_gpu_policy, "temp_unit": _check_temp_unit,
-           "last_shift_mode": _check_shift_mode}
+           "last_shift_mode": _check_shift_mode, "last_fan_mode": _check_fan_mode,
+           "last_fan_curve": _check_fan_curve}
 
 
 def _same_type(value: Any, default: Any) -> bool:
@@ -123,6 +135,12 @@ def validate(raw: Any) -> dict[str, Any]:
         if key == "profiles":
             from .profiles import sanitize_profiles
             value = sanitize_profiles(value)
+        if key == "cpu_tuning_backup":
+            from .cputune import sanitize_backup
+            clean = sanitize_backup(value)
+            if clean != value:
+                log.warning("settings: dropped invalid entries from cpu_tuning_backup")
+            value = clean
         settings[key] = value
     for key in ("auto_profile_ac", "auto_profile_battery"):
         if settings[key] and settings[key] not in settings["profiles"]:

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QWidget
 
 from ...telemetry import Snapshot
 from .. import fmt, theme
 from ..controller import HISTORY_SECONDS, Controller
 from ..widgets.common import Card, StatTile
+from ..widgets.core_load import CoreLoadView
 from ..widgets.gauge import CircularGauge
 from ..widgets.sparkline import LiveGraph, Series
 from .base import Page
@@ -94,6 +95,17 @@ class DashboardPage(Page):
         grid.addWidget(mem_card, 0, 2)
         grid.addWidget(bat_card, 1, 0)
         grid.addWidget(net_card, 1, 1)
+        # Per-core load, grouped into P-cores / E-cores when the topology is known.
+        self.cores_card = Card("Cores")
+        topo = c.cpu_topology
+        self.cores_info = QLabel(topo.describe() if topo is not None and topo.source != "fallback" else "")
+        self.cores_info.setObjectName("Muted")
+        assert self.cores_card.title_label is not None
+        self.cores_card.header.addWidget(self.cores_info)
+        self.cores_view = CoreLoadView(topo)
+        self.cores_view.setToolTip("Load of every logical processor")
+        self.cores_card.body.addWidget(self.cores_view, 1)
+        grid.addWidget(self.cores_card, 1, 2)
         for col in range(3):
             grid.setColumnStretch(col, 1)
         self.layout_.addLayout(grid)
@@ -133,6 +145,7 @@ class DashboardPage(Page):
             name = "this app" if tp.pid == _OWN_PID else tp.name[:16]
             self.s_cpu_top.set_value(f"{name} {tp.cpu_pct:.0f}%")
         self.s_cpu_cores.set_value(fmt.pct(max(cpu.per_core_pct)) if cpu.per_core_pct else fmt.NA)
+        self.cores_view.set_loads(cpu.per_core_pct)
 
         self.s_gpu_use.set_value("asleep" if gpu.active is False else fmt.pct(gpu.usage_pct))
         self.s_gpu_clk.set_value(fmt.mhz(gpu.core_clock_mhz))

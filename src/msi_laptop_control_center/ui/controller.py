@@ -17,6 +17,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QThreadPool, Signal, Slot
 
+from ..cputune import CpuTopology, CpuTuningError, ProcessorTuning, sanitize_backup
 from ..hw import ec_map, safety
 from ..hw.base import Backend, BackendError, Capabilities, FanCurve, FanCurvePoint, FanMode, HwState, ShiftMode
 from ..powerplan import PowerPlan, PowerPlanError, PowerPlans
@@ -27,6 +28,9 @@ log = logging.getLogger(__name__)
 
 HISTORY_SECONDS = 120
 REFRESH_CHOICES_MS = (500, 1000, 2000, 5000)
+#: Write labels (also shown in error toasts) the controller reacts to after a successful write.
+SHIFT_WRITE_LABEL = "Performance mode"
+FAN_WRITE_LABELS = frozenset({"Fan mode", "Fan curve", "Fan settings"})
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "refresh_ms": 1000,              # telemetry interval while the window is visible
@@ -41,11 +45,20 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # `restore_shift_mode` is on, so the mode survives reboots without MSI Center.
     "last_shift_mode": "",
     "restore_shift_mode": True,
+    # Last fan mode (+ curve when ADVANCED) chosen in the app ("" / {} = none yet). Re-applied at
+    # startup and after a performance-mode change reset it (leaving Silent sets the fans to AUTO),
+    # while `restore_fan_settings` is on. Closing the app still hands the fans back to the firmware.
+    "last_fan_mode": "",
+    "last_fan_curve": {},            # {"cpu": [[temp_c, pct], ...], "gpu": [...]}
+    "restore_fan_settings": True,
     # User profiles (see msi_laptop_control_center.profiles): name -> profile dict. Auto-switch targets
     # are profile names ("" = off) applied on an AC/battery change, only while writes are enabled.
     "profiles": {},
     "auto_profile_ac": "",
     "auto_profile_battery": "",
+    # Original processor power settings ({alias: [ac, dc]}) saved before the first change made by the
+    # Processor tuning card; "Restore original" writes them back and clears this.
+    "cpu_tuning_backup": {},
 }
 
 CollectorFactory = Callable[[Backend, GpuPolicy], Collector]
@@ -64,14 +77,19 @@ def _sanitize(settings: dict[str, Any]) -> dict[str, Any]:
         s["temp_unit"] = "C"
     if s["last_shift_mode"] not in {"", *(m.value for m in ShiftMode)}:
         s["last_shift_mode"] = ""
+    if s["last_fan_mode"] not in {"", *(m.value for m in FanMode)}:
+        s["last_fan_mode"] = ""
+    if s["last_fan_curve"] and curve_from_json(s["last_fan_curve"]) is None:
+        s["last_fan_curve"] = {}
     for key in ("start_minimized", "minimize_to_tray", "hw_writes_enabled", "experimental_curve_writes",
-                "tray_hint_shown", "restore_shift_mode"):
+                "tray_hint_shown", "restore_shift_mode", "restore_fan_settings"):
         s[key] = bool(s[key])
     if not isinstance(s["profiles"], dict):
         s["profiles"] = {}
     for key in ("auto_profile_ac", "auto_profile_battery"):
         if not isinstance(s[key], str) or s[key] not in s["profiles"]:
             s[key] = ""
+    s["cpu_tuning_backup"] = sanitize_backup(s["cpu_tuning_backup"])
     return s
 
 
@@ -86,6 +104,8 @@ class Controller(QObject):
     history_reset = Signal()
     #: (plans: tuple[PowerPlan, ...], active guid | None) after a refresh or a switch
     power_plans_changed = Signal(object, object)
+    #: processor tuning values ({alias: (ac, dc)}) after a refresh, apply or restore
+    cpu_tuning_changed = Signal(object)
 
     _job_done = Signal(str, object, object, bool)   # worker -> GUI: (op, error|None, HwState|None, is_write)
 
@@ -96,6 +116,8 @@ class Controller(QObject):
         *,
         collector_factory: CollectorFactory | None = None,
         power_plans: PowerPlans | None = None,
+        cpu_tuning: ProcessorTuning | None = None,
+        cpu_topology: CpuTopology | None = None,
         parent: QObject | None = None,
     ) -> None:
         """
@@ -103,6 +125,8 @@ class Controller(QObject):
         collector_factory: `(backend, gpu_policy) -> Collector`; defaults to `Collector.create_default`.
             Tests inject a collector built on fake psutil so nothing real is touched.
         power_plans: Windows power plan provider (None hides the power plan controls).
+        cpu_tuning: processor power settings provider (None hides the Processor tuning card).
+        cpu_topology: P-core/E-core layout for the dashboard Cores view (None = flat layout).
         """
         super().__init__(parent)
         self._backend = backend
@@ -128,6 +152,9 @@ class Controller(QObject):
         self._power_plans = power_plans
         self._plans: tuple[PowerPlan, ...] = ()
         self._active_plan: str | None = None
+        self._cpu_tuning = cpu_tuning
+        self._cpu_topology = cpu_topology
+        self._cpu_values: dict[str, tuple[int, int]] | None = None
         self._job_done.connect(self._on_job_done)
 
     # ------------------------------------------------------------------ read-only properties
@@ -202,6 +229,7 @@ class Controller(QObject):
             self._poller.start()
         self.refresh_state()
         self.refresh_power_plans()
+        self.refresh_cpu_tuning()
 
     def shutdown(self) -> None:
         """Stop telemetry and wait for pending writes. Idempotent. Does not close the backend."""
@@ -344,7 +372,7 @@ class Controller(QObject):
 
     @Slot(object)
     def set_shift_mode(self, mode: ShiftMode) -> None:
-        self._write("Performance mode", lambda b: b.set_shift_mode(mode))
+        self._write(SHIFT_WRITE_LABEL, lambda b: b.set_shift_mode(mode))
 
     @Slot(bool)
     def set_cooler_boost(self, on: bool) -> None:
@@ -379,17 +407,57 @@ class Controller(QObject):
     def set_fn_win_swap(self, on: bool) -> None:
         self._write("Fn/Win swap", lambda b: b.set_fn_win_swap(bool(on)))
 
-    def _restore_shift_mode(self, state: HwState) -> None:
-        """Startup: put the remembered performance mode back if the firmware came up in another one."""
+    def _restore_shift_mode(self, state: HwState) -> bool:
+        """Startup: put the remembered performance mode back if the firmware came up in another one.
+
+        Returns True when a write was queued."""
         saved = self._settings["last_shift_mode"]
         if not saved or not self._settings["restore_shift_mode"] or not self.can_write:
-            return
+            return False
         mode = ShiftMode(saved)
         if mode is state.shift_mode or mode not in self._caps.shift_modes:
-            return
+            return False
         log.info("restoring remembered performance mode %s (firmware reports %s)", mode.value,
                  state.shift_mode.value if state.shift_mode else "unknown")
         self.set_shift_mode(mode)
+        return True
+
+    def _remember_fan_settings(self, state: HwState) -> None:
+        """After a successful fan write: store the fan mode (+ curve when ADVANCED) for later restores."""
+        if state.fan_mode is None:
+            return
+        changes: dict[str, Any] = {"last_fan_mode": state.fan_mode.value}
+        if state.fan_mode is FanMode.ADVANCED and state.fan_curve is not None:
+            changes["last_fan_curve"] = curve_to_json(state.fan_curve)
+        self.update_settings(changes)
+
+    def _restore_fan_settings(self, state: HwState) -> bool:
+        """Re-apply the remembered fan mode/curve if the hardware differs. Returns True when queued.
+
+        Skipped in the Silent performance mode: the firmware couples it to the silent fan mode."""
+        saved = self._settings["last_fan_mode"]
+        if not saved or not self._settings["restore_fan_settings"] or not self.can_write:
+            return False
+        if state.shift_mode is ShiftMode.SILENT:
+            return False
+        mode = FanMode(saved)
+        if mode not in self._caps.fan_modes:
+            return False
+        curve = None
+        if mode is FanMode.ADVANCED:
+            curve = curve_from_json(self._settings["last_fan_curve"])
+            if curve is not None and self.validate_curve(curve) is not None:
+                log.warning("remembered fan curve rejected by the safety checks; not restored")
+                return False
+            if curve is None and state.fan_curve is None:
+                return False   # no curve to run ADVANCED with
+        same_curve = curve is None or curve == state.fan_curve
+        if mode is state.fan_mode and same_curve:
+            return False
+        log.info("restoring remembered fan mode %s (hardware reports %s)", mode.value,
+                 state.fan_mode.value if state.fan_mode else "unknown")
+        self.apply_fan_settings(mode, None if same_curve else curve)
+        return True
 
     # ------------------------------------------------------------------ Windows power plans
     # Not a firmware write: switching the plan is an ordinary Windows user setting, so it is not gated
@@ -442,6 +510,80 @@ class Controller(QObject):
             self._power_plans.open_settings()
         except (PowerPlanError, OSError) as e:
             self.error.emit(str(e))
+
+    # ------------------------------------------------------------------ processor tuning (cputune)
+    # Windows power plan settings like the plan switch above: not gated by `hw_writes_enabled`, fast local
+    # calls on the GUI thread. The original values are saved in settings before the first change.
+    @property
+    def has_cpu_tuning(self) -> bool:
+        return self._cpu_tuning is not None
+
+    @property
+    def cpu_topology(self) -> CpuTopology | None:
+        return self._cpu_topology
+
+    @property
+    def cpu_tuning_values(self) -> dict[str, tuple[int, int]]:
+        """Last read {alias: (charger, battery)} values ({} before the first read or on failure)."""
+        return dict(self._cpu_values or {})
+
+    @property
+    def cpu_tuning_backup(self) -> dict[str, list[int]]:
+        return dict(self._settings["cpu_tuning_backup"])
+
+    @Slot()
+    def refresh_cpu_tuning(self) -> None:
+        if self._cpu_tuning is None or self._shut_down:
+            return
+        try:
+            values = self._cpu_tuning.read()
+        except (CpuTuningError, OSError) as e:
+            log.warning("reading processor settings failed: %s", e)
+            return
+        if values != self._cpu_values:
+            self._cpu_values = values
+            self.cpu_tuning_changed.emit(dict(values))
+
+    def apply_cpu_tuning(self, changes: dict[str, int]) -> bool:
+        """Write `changes` ({alias: value}, same value on charger and battery). Returns True on success."""
+        if self._cpu_tuning is None or not changes:
+            return False
+        ok = True
+        saved_backup = False
+        try:
+            current = self._cpu_tuning.read()
+            if not self._settings["cpu_tuning_backup"]:
+                self.set_setting("cpu_tuning_backup", {k: [ac, dc] for k, (ac, dc) in current.items()})
+                saved_backup = True
+            self._cpu_tuning.write(changes)
+        except (CpuTuningError, OSError) as e:
+            ok = False
+            self.error.emit(f"Processor tuning: {e}")
+        self._cpu_values = None   # force a re-emit so the card snaps to the real state
+        self.refresh_cpu_tuning()
+        if not ok and saved_backup and self._cpu_values is not None:
+            # Nothing was changed: drop the backup again so "Restore original" stays meaningful.
+            backup = {k: tuple(v) for k, v in self._settings["cpu_tuning_backup"].items()}
+            if all(self._cpu_values.get(k) == v for k, v in backup.items()):
+                self.set_setting("cpu_tuning_backup", {})
+        return ok
+
+    def restore_cpu_tuning(self) -> bool:
+        """Write the saved original values back and clear the backup. Returns True on success."""
+        backup = self._settings["cpu_tuning_backup"]
+        if self._cpu_tuning is None or not backup:
+            return False
+        try:
+            self._cpu_tuning.write({k: (v[0], v[1]) for k, v in backup.items()})
+        except (CpuTuningError, OSError) as e:
+            self.error.emit(f"Processor tuning: {e}")
+            ok = False
+        else:
+            self.set_setting("cpu_tuning_backup", {})
+            ok = True
+        self._cpu_values = None
+        self.refresh_cpu_tuning()
+        return ok
 
     # ------------------------------------------------------------------ worker plumbing
     def _write(self, label: str, fn: Callable[[Backend], None]) -> None:
@@ -505,9 +647,16 @@ class Controller(QObject):
             self.state_changed.emit(state)
             if is_write and err is None and state.shift_mode is not None:
                 self.set_setting("last_shift_mode", state.shift_mode.value)
+            if is_write and err is None and label in FAN_WRITE_LABELS:
+                self._remember_fan_settings(state)
             if not self._restore_checked:
                 self._restore_checked = True
-                self._restore_shift_mode(state)
+                # A restored performance mode re-applies the fans after it lands (branch below).
+                if not self._restore_shift_mode(state):
+                    self._restore_fan_settings(state)
+            elif is_write and err is None and label == SHIFT_WRITE_LABEL and self._pending == 0:
+                # Only when nothing else is queued: a profile queues its own fan settings after the mode.
+                self._restore_fan_settings(state)
         if err is not None:
             self.error.emit(f"{label}: {err}")
         if is_write:
@@ -523,3 +672,30 @@ def curve_from_points(cpu: list[tuple[int, int]] | tuple[FanCurvePoint, ...],
     def conv(pts: Any) -> tuple[FanCurvePoint, ...]:
         return tuple(p if isinstance(p, FanCurvePoint) else FanCurvePoint(int(p[0]), int(p[1])) for p in pts)
     return FanCurve(cpu=conv(cpu), gpu=conv(gpu))
+
+
+def curve_to_json(curve: FanCurve) -> dict[str, list[list[int]]]:
+    return {"cpu": [[p.temp_c, p.speed_pct] for p in curve.cpu],
+            "gpu": [[p.temp_c, p.speed_pct] for p in curve.gpu]}
+
+
+def curve_from_json(raw: Any) -> FanCurve | None:
+    """Parse a stored curve ({"cpu": [[t, pct], ...], "gpu": [...]}); None if missing or malformed."""
+    if not isinstance(raw, dict):
+        return None
+
+    def pts(key: str) -> tuple[FanCurvePoint, ...] | None:
+        v = raw.get(key)
+        if not isinstance(v, list) or not 1 <= len(v) <= 16:
+            return None
+        out = []
+        for p in v:
+            if (not isinstance(p, list) or len(p) != 2
+                    or not all(isinstance(x, int) and not isinstance(x, bool) for x in p)
+                    or not (0 <= p[0] <= 110 and 0 <= p[1] <= 150)):
+                return None
+            out.append(FanCurvePoint(p[0], p[1]))
+        return tuple(out)
+
+    cpu, gpu = pts("cpu"), pts("gpu")
+    return None if cpu is None or gpu is None else FanCurve(cpu=cpu, gpu=gpu)

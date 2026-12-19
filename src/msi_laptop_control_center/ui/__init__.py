@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QApplication
 
+    from ..cputune import CpuTopology, ProcessorTuning
     from ..hw.base import Backend
     from ..powerplan import PowerPlans
     from .controller import CollectorFactory, Controller
@@ -41,6 +42,8 @@ def build(
     collector_factory: CollectorFactory | None = None,
     on_settings_changed: Callable[[dict[str, Any]], None] | None = None,
     power_plans: PowerPlans | None | str = "auto",
+    cpu_tuning: ProcessorTuning | None | str = "auto",
+    cpu_topology: CpuTopology | None | str = "auto",
     start: bool = True,
     poll: bool = True,
 ) -> UiHandles:
@@ -48,7 +51,8 @@ def build(
 
     The backend must already be open. `start=False` skips starting telemetry/state loading.
     `power_plans="auto"` picks the Windows power plan provider for the backend (in-memory mock for
-    the mock backend); pass a provider or None to override.
+    the mock backend); pass a provider or None to override. `cpu_tuning` / `cpu_topology` work the same
+    way (processor power settings provider and P-core/E-core layout, see `cputune`).
     """
     import sys
 
@@ -68,8 +72,15 @@ def build(
     if power_plans == "auto":
         from ..powerplan import create_power_plans
         power_plans = create_power_plans(backend.name)
+    if cpu_tuning == "auto":
+        from ..cputune import create_cpu_tuning
+        cpu_tuning = create_cpu_tuning(backend.name)
+    if cpu_topology == "auto":
+        from ..cputune import create_cpu_topology
+        cpu_topology = create_cpu_topology(backend.name)
     controller = Controller(backend, settings, collector_factory=collector_factory,
-                            power_plans=power_plans)  # type: ignore[arg-type]
+                            power_plans=power_plans,  # type: ignore[arg-type]
+                            cpu_tuning=cpu_tuning, cpu_topology=cpu_topology)  # type: ignore[arg-type]
     if on_settings_changed is not None:
         controller.settings_changed.connect(on_settings_changed)
     window = MainWindow(controller)

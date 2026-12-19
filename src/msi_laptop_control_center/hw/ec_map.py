@@ -29,8 +29,12 @@ VERIFICATION STATUS (nobody has run this code on a Katana 15 B13VGK yet):
   shift mode 0xD2, fan mode 0xD4 (auto/silent/advanced), cooler boost 0x98 bit 7, charge
   control 0xD7, webcam 0x2E bit 1, fn/win 0xE8 bit 4 (inverted), super battery 0xEB mask 0x0F,
   realtime temps 0x68/0x80 and duty 0x71/0x89.
-- UNVERIFIED for 1585EMS1: fan curve addresses (taken from the 1583EMS1 YAMDCC config), RPM
-  pair addresses, the meaning of fn/win "swapped", and BALANCED = 0xC1 + fan auto (GhostDeck
+- READ-VERIFIED on a real 1585EMS1.111 dump (AUTO mode): the fan curve block layout (up thresholds,
+  speeds, down thresholds = up - 3, for both fans) and the factory curve. Writing a curve and its
+  effect in ADVANCED mode are not verified yet, so curve writes stay behind experimental_curve_writes.
+  Cooler Boost on/off dumps also confirmed 0x98 bit 7 and the RPM pairs 0xC8/0xCA (off: ~2400/2700
+  rpm at 50 % duty; on: ~7600/6000 rpm while the duty registers keep showing the curve value).
+- UNVERIFIED for 1585EMS1: writing the fan curve addresses (from the 1583EMS1 YAMDCC config), the meaning of fn/win "swapped", and BALANCED = 0xC1 + fan auto (GhostDeck
   measured it on a different board). Everything unverified is listed in `EcMap.unverified`.
 """
 from __future__ import annotations
@@ -162,11 +166,13 @@ def _curve(points: list[tuple[int, int]]) -> tuple[FanCurvePoint, ...]:
     return tuple(FanCurvePoint(t, s) for t, s in points)
 
 
-# Katana GF66 12UG factory curve from [YAMDCC] (same EC family); used as the best guess for
-# Katana 15 B13V until a real dump is available. UNVERIFIED for 1585EMS1.
+# Factory (AUTO) curve of the Katana 15 B13V. Earlier this was the Katana GF66 12UG curve from [YAMDCC].
 KATANA_FACTORY_CURVE = FanCurve(
-    cpu=_curve([(0, 38), (55, 43), (62, 48), (69, 54), (76, 60), (82, 70), (87, 85)]),
-    gpu=_curve([(0, 0), (55, 43), (61, 48), (67, 54), (72, 60), (77, 70), (82, 85)]),
+    # Read from a real Katana 15 B13VGK (EC 1585EMS1.111) in AUTO fan mode with tools/ec_dump.py:
+    # up thresholds 0x6A..0x6F / 0x82..0x87, speeds 0x72..0x78 / 0x8A..0x90 (down thresholds = up - 3).
+    # Both fans use the same table.
+    cpu=_curve([(0, 40), (50, 50), (58, 60), (66, 70), (74, 80), (82, 90), (90, 100)]),
+    gpu=_curve([(0, 40), (50, 50), (58, 60), (66, 70), (74, 80), (82, 90), (90, 100)]),
 )
 
 KATANA_15_B13V = EcMap(
@@ -220,8 +226,8 @@ KATANA_15_B13V = EcMap(
     max_fan_pct=100,                         # [YAMDCC] MaxSpeed 100; [I848] >100 reads back 150, no faster
     factory_curve=KATANA_FACTORY_CURVE,
     unverified=(
-        "cpu.curve", "gpu.curve", "cpu.rpm_addr", "gpu.rpm_addr", "fn_win_swap.semantics",
-        "shift_recipes.BALANCED", "shift_recipes.SILENT", "factory_curve",
+        "cpu.curve", "gpu.curve", "fn_win_swap.semantics",
+        "shift_recipes.BALANCED", "shift_recipes.SILENT",
     ),
 )
 
