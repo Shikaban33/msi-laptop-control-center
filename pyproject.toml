@@ -1,0 +1,61 @@
+[project]
+name = "msi-laptop-control-center"
+version = "0.1.0"
+description = "MSI Laptop Control Center: performance modes, fans, battery, power plans and telemetry for MSI laptops (Katana 15 B13VGK)"
+readme = "README.md"
+authors = [
+    { name = "Shikabane" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "psutil>=7.2.2",
+    "pyside6-essentials>=6.12.1",
+    "pywin32>=306 ; sys_platform == 'win32'",
+]
+
+[project.scripts]
+msi-laptop-control-center = "msi_laptop_control_center:main"
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["packaging/build", "build", "dist"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify (subset), no print in library code
+select = ["E", "F", "W", "I", "B", "UP", "SIM1", "T20"]
+ignore = [
+    "E731",   # lambda assignment: used deliberately for small Qt callbacks
+    "B008",   # function calls in defaults (dataclass field factories)
+    "SIM105", # contextlib.suppress: plain try/except is clearer in shutdown paths
+    "SIM112", # Windows env var names (SystemRoot, ProgramFiles) are case-insensitive; keep the docs spelling
+    "B905",   # zip() without strict=: truncation is intended (curve points vs. register lists)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["T20", "B011", "E702"]   # compact `step(); advance()` lines in timing tests
+"tools/**" = ["T20"]
+"packaging/**" = ["T20", "F821"]   # PyInstaller spec globals (Analysis, PYZ, EXE, COLLECT)
+"src/msi_laptop_control_center/app.py" = ["T20"]   # stderr fallback when no GUI/log is available
+
+[tool.ruff.lint.isort]
+known-first-party = ["msi_laptop_control_center"]
+known-local-folder = ["fakes"]
+
+[tool.ruff.format]
+quote-style = "double"

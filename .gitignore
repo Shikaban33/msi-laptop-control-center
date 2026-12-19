@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# uv / virtualenv
+.venv/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# PyInstaller output (the .spec in packaging/ is tracked)
+build/
+dist/
+
+# App logs/settings if a run ever writes locally
+logs/
+*.log
+*.bak
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+settings.json
+.*.tmp
+*.tmp
+autostart-task.xml
+
+# EC dumps from tools/ec_dump.py (machine-specific firmware data)
+dump-*.txt
+ec-dump*.txt
+
+# Secrets / local config
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+
+# More OS / editor files
+.DS_Store
+*.swp
+*~
