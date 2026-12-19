@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -20,6 +21,26 @@ from PySide6.QtWidgets import (
 )
 
 from .. import icons, theme
+
+
+def plain_label(text: str = "", parent: QWidget | None = None) -> QLabel:
+    """QLabel that never interprets its text as HTML (for anything holding user-controlled strings:
+    preset / layout / power plan / process names, error messages)."""
+    label = QLabel(parent)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setText(text)
+    return label
+
+
+def message_box(icon: QMessageBox.Icon, title: str, text: str, buttons: QMessageBox.StandardButton,
+                parent: QWidget | None = None,
+                default: QMessageBox.StandardButton = QMessageBox.StandardButton.NoButton) -> QMessageBox:
+    """QMessageBox showing `text` literally (the static helpers auto-detect rich text)."""
+    box = QMessageBox(icon, title, text, buttons, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    if default != QMessageBox.StandardButton.NoButton:
+        box.setDefaultButton(default)
+    return box
 
 
 def set_text(label: QLabel, text: str) -> None:
@@ -42,7 +63,7 @@ class Card(QFrame):
         if title:
             self.header = QHBoxLayout()
             self.header.setSpacing(8)
-            self.title_label = QLabel(title)
+            self.title_label = plain_label(title)   # may be replaced by the GPU name
             self.title_label.setObjectName("CardTitle")
             self.header.addWidget(self.title_label)
             self.header.addStretch(1)
@@ -59,7 +80,7 @@ class StatTile(QWidget):
         lay.setSpacing(2)
         self.label = QLabel(label)
         self.label.setObjectName("StatLabel")
-        self.value = QLabel(value)
+        self.value = plain_label(value)   # may show a process name
         self.value.setObjectName("StatValue")
         self.value.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         lay.addWidget(self.label)
@@ -83,7 +104,7 @@ class Banner(QFrame):
         ic = QLabel()
         ic.setPixmap(icons.pixmap("lock", "#f8d58e", 18))
         lay.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
-        self.text = QLabel(text)
+        self.text = plain_label(text)   # may include error text
         self.text.setWordWrap(True)
         lay.addWidget(self.text, 1)
         self.button: QPushButton | None = None
@@ -108,7 +129,7 @@ class Toast(QFrame):
         lay.setSpacing(10)
         self._icon = QLabel()
         lay.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignTop)
-        self.label = QLabel()
+        self.label = plain_label()   # messages include preset / layout / plan names and error text
         self.label.setWordWrap(True)
         self.label.setMaximumWidth(380)
         lay.addWidget(self.label, 1)
@@ -128,7 +149,7 @@ class Toast(QFrame):
             self.style().unpolish(self)
             self.style().polish(self)
         self._icon.setPixmap(icons.pixmap("warning" if kind == "error" else "plug",
-                                          theme.ACCENT if kind == "error" else theme.GOOD, 18))
+                                          theme.CRITICAL if kind == "error" else theme.GOOD, 18))
         self.label.setText(text)
         self.adjustSize()
         self.reposition()

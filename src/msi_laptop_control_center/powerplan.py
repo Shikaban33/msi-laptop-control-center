@@ -28,7 +28,7 @@ import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -49,10 +49,25 @@ OVERLAY_NAMES: dict[str, str] = {
 }
 
 
+# Power plan names are chosen by any user (powercfg /changename): cap what the UI shows.
+MAX_PLAN_NAME = 64
+
+
+def elide_plan_name(name: str, limit: int = MAX_PLAN_NAME) -> str:
+    """`name` cut to `limit` characters (ending in "…") when longer; unchanged otherwise."""
+    return name if len(name) <= limit else name[: limit - 1].rstrip() + "…"
+
+
 @dataclass(frozen=True, slots=True)
 class PowerPlan:
     guid: str   # lower-case canonical form, e.g. "381b4222-f694-41f0-9685-ff5bb260df2e"
-    name: str
+    name: str   # display name (Windows plans: elided to MAX_PLAN_NAME characters)
+    full_name: str = field(default="", compare=False)   # untruncated name when `name` was elided
+
+    @property
+    def tooltip(self) -> str:
+        """The untruncated name, for a tooltip next to the (possibly elided) display name."""
+        return self.full_name or self.name
 
 
 class PowerPlanError(RuntimeError):
@@ -152,6 +167,13 @@ ERROR_NO_MORE_ITEMS = 259
 ACCESS_SCHEME = 16
 
 
+def declare_local_free(kernel32: Any) -> None:
+    """Pointer-sized prototype for ``LocalFree`` (the ctypes default int would truncate a 64-bit pointer)."""
+    import ctypes
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+
 def _guid_type() -> Any:
     import ctypes
 
@@ -169,12 +191,15 @@ class WindowsPowerPlans(PowerPlans):
     def __init__(self, powrprof: Any = None, kernel32: Any = None) -> None:
         """`powrprof` / `kernel32` can be injected (tests); by default they are loaded lazily."""
         import ctypes
+
+        from .winpaths import load_system_dll
         self._ct = ctypes
         self._GUID = _guid_type()
         if powrprof is None:
-            powrprof = ctypes.WinDLL("powrprof.dll")
+            powrprof = load_system_dll("powrprof.dll")
         if kernel32 is None:
             kernel32 = ctypes.WinDLL("kernel32.dll")
+            declare_local_free(kernel32)
         self._pp = powrprof
         self._k32 = kernel32
         self._list_cache: tuple[float, tuple[PowerPlan, ...]] | None = None   # (monotonic time, plans)
@@ -233,7 +258,9 @@ class WindowsPowerPlans(PowerPlans):
             if rc != ERROR_SUCCESS:
                 raise PowerPlanError(f"PowerEnumerate failed (error {rc})")
             guid = self._from_guid(g)
-            plans.append(PowerPlan(guid, self._friendly_name(g) or guid))
+            full = self._friendly_name(g) or guid
+            short = elide_plan_name(full)
+            plans.append(PowerPlan(guid, short, full if short != full else ""))
             index += 1
         return tuple(plans)
 
@@ -303,7 +330,10 @@ class WindowsPowerPlans(PowerPlans):
 
     def open_settings(self) -> None:
         import subprocess
-        control = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "control.exe")
+
+        from .winpaths import DEFAULT_SYSTEM_DIR, system_dir
+        # System32 from the OS, not %SystemRoot% (user-writable via HKCU\Environment; we run elevated)
+        control = os.path.join(system_dir() or DEFAULT_SYSTEM_DIR, "control.exe")
         try:
             subprocess.Popen([control, "/name", "Microsoft.PowerOptions"], close_fds=True)
         except OSError as e:
@@ -319,6 +349,6 @@ def create_power_plans(backend_name: str) -> PowerPlans | None:
         return None
     try:
         return WindowsPowerPlans()
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 - DLL or export missing after a Windows update: hide the controls
         log.warning("Windows power plan API unavailable: %s", e)
         return None

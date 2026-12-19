@@ -246,7 +246,7 @@ def test_update_rename_delete(app, make_ui):
         rename_preset(c, "eco", "Mine")
 
 
-@pytest.mark.parametrize("name", ["", "   ", "Eco", "EXTREME", "normal", "x" * 41, "taken", "TAKEN"])
+@pytest.mark.parametrize("name", ["", "   ", "Eco", "eco plus", "EXTREME", "normal", "x" * 41, "taken", "TAKEN"])
 def test_invalid_names_rejected(app, make_ui, name):
     h = make_ui({"custom_presets": {"Taken": {}}})
     with pytest.raises(ValueError):
@@ -315,7 +315,7 @@ def test_app_starts_with_old_profiles_and_shows_no_presets(config_dir):
 
     assert appmod.main(["--mock", "--exit-after-ms", "150"], collector_factory=safe_collector,
                        show_error=lambda *a: pytest.fail(f"unexpected error dialog {a}"), on_ready=on_ready) == 0
-    assert seen == {"buttons": [], "tray": ["Eco", "Normal", "High", "Extreme"], "auto": ("", "")}
+    assert seen == {"buttons": [], "tray": ["Eco Plus", "Normal", "High", "Extreme"], "auto": ("", "")}
 
 
 # ------------------------------------------------------------------------------------------ auto-switch
@@ -431,7 +431,7 @@ def test_card_save_apply_menu_and_auto(app, make_ui):
 
     # auto-switch combos list Off, built-ins, then custom presets
     assert [card.auto_ac.itemText(i) for i in range(card.auto_ac.count())] == [
-        "Off", "Eco", "Normal", "High", "Extreme", "Night"]
+        "Off", "Eco Plus", "Normal", "High", "Extreme", "Night"]
     card.auto_bat.setCurrentIndex(card.auto_bat.findData("custom:Night"))
     card.auto_ac.setCurrentIndex(card.auto_ac.findData("normal"))
     assert (c.settings["auto_preset_ac"], c.settings["auto_preset_battery"]) == ("normal", "custom:Night")
@@ -469,7 +469,7 @@ def test_tray_lists_builtins_then_custom(app, make_ui):
     t = h.tray
     acts = t.preset_menu.actions()
     labels = ["---" if a.isSeparator() else a.text() for a in acts]
-    assert labels == ["Eco", "Normal", "High", "Extreme", "---", "A-side", "b-side"]
+    assert labels == ["Eco Plus", "Normal", "High", "Extreme", "---", "A-side", "b-side"]
     t.preset_actions["custom:b-side"].trigger()
     settle(app, h.controller)
     assert h.controller.settings["active_preset"] == "custom:b-side"
@@ -484,4 +484,5 @@ def test_tray_lists_builtins_then_custom(app, make_ui):
 
 def test_tray_hides_separator_without_custom_presets(app, make_ui):
     h = make_ui()
-    assert [a.text() for a in h.tray.preset_menu.actions() if a.isVisible()] == ["Eco", "Normal", "High", "Extreme"]
+    visible = [a.text() for a in h.tray.preset_menu.actions() if a.isVisible()]
+    assert visible == ["Eco Plus", "Normal", "High", "Extreme"]

@@ -152,3 +152,41 @@ def test_review_curve_with_fan_off_between_thresholds_is_rejected():
         safety.validate_curve(CAPS, FanCurve(cpu=hole, gpu=GOOD.gpu))
     ok = pts((0, 0), (40, 0), (50, 0), (60, 0), (70, 0), (85, 70), (100, 100))
     assert safety.validate_curve(CAPS, FanCurve(cpu=ok, gpu=GOOD.gpu)).cpu == ok
+
+
+def test_floor_must_not_depend_on_the_unverified_last_point():
+    """Security review: the last point may be ignored by the EC (factory table: "point 6 looks unused"),
+    so 0 % everywhere except the last point must be refused even though the 85 C point says 70 %."""
+    hostile = pts((0, 0), (20, 0), (30, 0), (40, 0), (50, 0), (60, 0), (85, 70))
+    with pytest.raises(SafetyError, match="last point"):
+        safety.validate_curve(CAPS, FanCurve(cpu=hostile, gpu=GOOD.gpu))
+    with pytest.raises(SafetyError, match="last point"):
+        safety.validate_curve(CAPS, FanCurve(cpu=GOOD.cpu, gpu=hostile))
+
+
+def test_second_to_last_point_must_meet_the_floor():
+    """The last point alone may not carry the floor, whether it sits at 85 C or above."""
+    for curve in (pts((0, 30), (40, 35), (50, 40), (60, 45), (70, 50), (80, 60), (85, 100)),
+                  pts((0, 30), (40, 35), (50, 40), (60, 45), (84, 50), (90, 70), (95, 100))):
+        with pytest.raises(SafetyError, match="at least 70"):
+            safety.validate_curve(CAPS, FanCurve(cpu=curve, gpu=GOOD.gpu))
+
+
+def test_floor_without_last_point_accepts_normal_and_builtin_curves():
+    from msi_laptop_control_center.presets import BUILTIN_PRESETS
+    ok = pts((0, 40), (50, 45), (58, 52), (66, 62), (74, 75), (80, 88), (85, 100))
+    assert safety.validate_curve(CAPS, FanCurve(cpu=ok, gpu=ok)).cpu == ok
+    for p in BUILTIN_PRESETS:
+        if p.curve is not None:
+            safety.validate_curve(CAPS, p.curve)
+
+
+def test_fan_editor_presets_still_pass_the_stricter_floor():
+    import dataclasses
+
+    from msi_laptop_control_center.ui.widgets.fan_curve import _PRESET_SPEEDS, make_preset
+    for name in _PRESET_SPEEDS:
+        for n in range(1, 12):
+            for max_pct in (70, 100, 150):
+                caps = dataclasses.replace(CAPS, curve_points=n, max_fan_pct=max_pct)
+                safety.validate_curve_points(caps, make_preset(name, n, max_pct), "cpu")

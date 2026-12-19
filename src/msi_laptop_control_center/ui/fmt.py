@@ -1,7 +1,28 @@
 """Pure formatting helpers (no Qt). `None` always renders as an en dash so missing data is obvious."""
 from __future__ import annotations
 
+import html
+
 NA = "–"
+
+
+def plain_tooltip(text: str) -> str:
+    """`text` as a tooltip that Qt shows literally.
+
+    Qt tooltips auto-detect rich text, so an untrusted string (preset / layout / power plan / process name)
+    could inject HTML (e.g. ``<img src="\\\\host\\x">`` makes the elevated process open an SMB connection).
+    The text is escaped and wrapped in ``<qt style="white-space:pre">`` so it is always rich text with no
+    markup of its own, laid out like the plain tooltip was (newlines kept, no word wrap, spaces not
+    collapsed). Empty stays empty (no tooltip).
+    """
+    if not text:
+        return ""
+    return '<qt style="white-space:pre">' + html.escape(text, quote=False) + "</qt>"
+
+
+def menu_text(text: str) -> str:
+    """`text` for a QAction / menu / button label: '&' is a mnemonic marker there, so double it."""
+    return text.replace("&", "&&")
 
 
 def to_unit(temp_c: float, unit: str) -> float:

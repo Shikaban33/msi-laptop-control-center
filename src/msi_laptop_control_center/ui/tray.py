@@ -148,7 +148,9 @@ class Tray(QObject):
             self.plan_menu.clear()
             self.plan_actions = {}
             for plan in plans:
-                a = QAction(plan.name, self.plan_menu)
+                a = QAction(fmt.menu_text(plan.name), self.plan_menu)   # '&' is not a mnemonic here
+                if plan.full_name:   # elided long name: full one in the tooltip
+                    a.setToolTip(fmt.plain_tooltip(plan.full_name))
                 a.setCheckable(True)
                 a.triggered.connect(lambda _=False, g=plan.guid: self._choose_plan(g))
                 self.plan_group.addAction(a)
@@ -163,9 +165,9 @@ class Tray(QObject):
             a.setChecked(True)
 
     def _add_preset_action(self, preset: Any) -> QAction:
-        a = QAction(preset.name, self.preset_menu)
+        a = QAction(fmt.menu_text(preset.name), self.preset_menu)
         a.setCheckable(True)
-        a.setToolTip(preset.details())
+        a.setToolTip(fmt.plain_tooltip(preset.details()))
         a.triggered.connect(lambda _=False, k=preset.key: self._apply_preset(k))
         self.preset_group.addAction(a)
         self.preset_menu.addAction(a)

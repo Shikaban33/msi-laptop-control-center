@@ -41,9 +41,9 @@ from ...presets import (
     save_current_preset,
     update_preset_from_current,
 )
-from .. import icons, theme
+from .. import fmt, icons, theme
 from ..controller import Controller
-from .common import Card, set_text
+from .common import Card, message_box, plain_label, set_text
 
 PRESET_ICONS = {"eco": "eco", "normal": "balanced", "high": "turbo", "extreme": "boost"}
 PRESETS_HINT = ("Sets the Windows power plan and power mode, the processor settings, the MSI performance mode, "
@@ -64,7 +64,7 @@ class PresetButton(QAbstractButton):
         self.preset = preset
         self.compact = compact
         self.setText(preset.name)
-        self.setToolTip(preset.details())
+        self.setToolTip(fmt.plain_tooltip(preset.details()))
         self.setAccessibleName(f"{preset.name} preset")
         self.setAccessibleDescription(self._desc_text())
         self.setCheckable(True)
@@ -96,7 +96,7 @@ class PresetButton(QAbstractButton):
         if compact:
             self.menu_button = QToolButton(self)
             self.menu_button.setText("⋯")
-            self.menu_button.setToolTip(f"Options for {preset.name}")
+            self.menu_button.setToolTip(fmt.plain_tooltip(f"Options for {preset.name}"))
             self.menu_button.setAccessibleName(f"{preset.name} options")
             self.menu_button.setAutoRaise(True)
             self.menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -226,7 +226,7 @@ class PresetsCard(Card):
         self.auto_ac.currentIndexChanged.connect(lambda _i: self._auto_changed())
         self.auto_bat.currentIndexChanged.connect(lambda _i: self._auto_changed())
 
-        self.status = QLabel()
+        self.status = plain_label()   # shows the (user-chosen) preset name
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
         self.body.addWidget(self.status)
@@ -310,8 +310,10 @@ class PresetsCard(Card):
         return text if ok else None
 
     def _confirm_dialog(self, title: str, text: str) -> bool:
-        answer = QMessageBox.question(self, title, text)
-        return answer == QMessageBox.StandardButton.Yes
+        # same buttons as QMessageBox.question, but the text (holds a preset name) is never HTML
+        box = message_box(QMessageBox.Icon.Question, title, text,
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        return box.exec() == QMessageBox.StandardButton.Yes
 
     def _default_name(self) -> str:
         taken = {n.casefold() for n in self.c.settings["custom_presets"]}

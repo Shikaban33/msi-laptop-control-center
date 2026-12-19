@@ -20,6 +20,7 @@ from collections.abc import Callable
 from ctypes import wintypes
 from typing import Any
 
+from ..winpaths import load_system_dll
 from .snapshot import ProcStats
 
 # --- network ------------------------------------------------------------------------------------
@@ -74,7 +75,7 @@ class IfCounters:
 
     @staticmethod
     def _load() -> Any:
-        ip = ctypes.WinDLL("iphlpapi")
+        ip = load_system_dll("iphlpapi.dll")
         ip.GetIfTable2.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
         ip.GetIfEntry2.argtypes = [ctypes.POINTER(_MIB_IF_ROW2)]
         ip.FreeMibTable.argtypes = [ctypes.c_void_p]
@@ -200,7 +201,8 @@ class ProcessCpuTop:
         name_len, = unpack("<H", mv, best_off + _OFF_NAME_LEN)
         name_ptr, = unpack("<Q", mv, best_off + _OFF_NAME_BUF)
         name = "?"
-        if name_ptr and base <= name_ptr < base + len(self._buf):
+        # the name must lie entirely inside the data the call returned (never read past it)
+        if name_ptr and base <= name_ptr and name_ptr + name_len <= base + len(mv):
             name = ctypes.wstring_at(name_ptr, name_len // 2)
         pct = best_delta / (dt * 1e7 * self._ncpu) * 100.0  # times are in 100 ns units
         return ProcStats(name=name, pid=best_pid, cpu_pct=min(pct, 100.0))

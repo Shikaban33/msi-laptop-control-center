@@ -463,8 +463,10 @@ def make_preset(name: str, n_points: int, max_pct: int = 100) -> tuple[FanCurveP
         prev_s = s
         pts.append(FanCurvePoint(int(t), s))
     # The EC steps: the point at or below HIGH_TEMP_C that is reached last is what runs at 85 C,
-    # so it (and everything after it) must already meet the floor.
-    gov = max((i for i, p in enumerate(pts) if i == 0 or p.temp_c <= safety.HIGH_TEMP_C), default=0)
+    # so it (and everything after it) must already meet the floor. hw.safety also requires that
+    # without the last point (it may be ignored by the EC), so look for it before the last point.
+    head = pts[:-1] if len(pts) >= 2 else pts
+    gov = max((i for i, p in enumerate(head) if i == 0 or p.temp_c <= safety.HIGH_TEMP_C), default=0)
     return tuple(p if i < gov else FanCurvePoint(p.temp_c, max(p.speed_pct, floor)) for i, p in enumerate(pts))
 
 

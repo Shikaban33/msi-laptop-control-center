@@ -1,8 +1,11 @@
 """App settings + About. Changes go to `Controller.update_settings` (re-emitted as settings_changed)."""
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
+from typing import Any
 
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QComboBox, QFormLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QWidget
 
 from ...hw.base import HwState
@@ -31,6 +34,32 @@ GPU_POLICY_LABELS = {
     GpuPolicy.WHEN_ACTIVE: "When active (recommended)",
     GpuPolicy.ALWAYS: "Always (may keep the dGPU awake)",
 }
+
+
+#: The Task Scheduler is queried / changed off the GUI thread; after this long without an answer the
+#: switch is usable again (a stuck Schedule service must never freeze or lock the page).
+AUTOSTART_TIMEOUT_MS = 20_000
+
+
+class _AutostartJob(QObject):
+    """Runs one Task Scheduler operation on a daemon thread. `finished(generation, result, error)` is
+    delivered on the GUI thread (queued to the page's slot)."""
+
+    finished = Signal(int, object, object)
+
+    def start(self, gen: int, fn: Callable[[], Any]) -> None:
+        def run() -> None:
+            result: Any = None
+            error: BaseException | None = None
+            try:
+                result = fn()
+            except Exception as e:  # noqa: BLE001 - reported through the signal
+                error = e
+            try:
+                self.finished.emit(gen, result, error)
+            except RuntimeError:   # the page was deleted meanwhile
+                pass
+        threading.Thread(target=run, name="autostart", daemon=True).start()
 
 
 def _app_version() -> str:
@@ -84,12 +113,18 @@ class SettingsPage(Page):
         win.body.addWidget(row("Minimize to tray", self.to_tray,
                                "Closing or minimizing the window keeps the app running in the system tray."))
         self.autostart: ToggleSwitch | None = None
+        self._autostart_gen = 0
+        self._autostart_job = _AutostartJob(self)
+        self._autostart_job.finished.connect(self._autostart_done)
+        self._autostart_timer = QTimer(self)
+        self._autostart_timer.setSingleShot(True)
+        self._autostart_timer.setInterval(AUTOSTART_TIMEOUT_MS)
+        self._autostart_timer.timeout.connect(self._autostart_timed_out)
+        self._autostart_op = False      # the running job changes the task (vs. only queries it)
         if controller.autostart is not None:
             self.autostart = ToggleSwitch()
-            try:
-                self.autostart.setChecked(controller.autostart.is_enabled())
-            except Exception:  # noqa: BLE001 - never break the page over a scheduler query
-                pass
+            a = controller.autostart
+            self._run_autostart(lambda: (bool(a.is_enabled()), None), op=False)
             self.autostart.clicked.connect(self._autostart_clicked)
             win.body.addWidget(row("Start with Windows", self.autostart,
                                    "Starts minimized in the tray at logon, as administrator, without a UAC "
@@ -143,6 +178,7 @@ class SettingsPage(Page):
         self.about_version = QLabel(_app_version())
         for k, v in (("Backend", self.about_backend), ("Model", self.about_model), ("EC firmware", self.about_fw),
                      ("Can write", self.about_write), ("Version", self.about_version)):
+            v.setTextFormat(Qt.TextFormat.PlainText)   # model / firmware strings come from the BIOS / EC
             lab = QLabel(k)
             lab.setObjectName("Muted")
             form.addRow(lab, v)
@@ -166,6 +202,7 @@ class SettingsPage(Page):
     def _confirm_dialog(self, title: str, text: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Warning, title, text,
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         return box.exec() == QMessageBox.StandardButton.Yes
 
@@ -175,18 +212,59 @@ class SettingsPage(Page):
             return
         self.c.set_setting("hw_writes_enabled", on)
 
+    # -- Start with Windows: every scheduler call runs off the GUI thread (schtasks / COM can hang)
+    @property
+    def autostart_busy(self) -> bool:
+        """A Task Scheduler query or change is still running (the switch is disabled meanwhile)."""
+        return self._autostart_timer.isActive()
+
+    def _run_autostart(self, fn: Callable[[], Any], *, op: bool) -> None:
+        self._autostart_gen += 1
+        self._autostart_op = op
+        if self.autostart is not None:
+            self.autostart.setEnabled(False)
+        self._autostart_timer.start()
+        self._autostart_job.start(self._autostart_gen, fn)
+
     def _autostart_clicked(self, on: bool) -> None:
         a = self.c.autostart
-        try:
-            a.enable() if on else a.disable()
-        except Exception as e:  # noqa: BLE001
-            self.c.error.emit(f"Start with Windows: {e}")
-        if self.autostart is not None:
+
+        def change() -> tuple[bool, BaseException | None]:
+            error: BaseException | None = None
             try:
-                actual = a.is_enabled()
+                a.enable() if on else a.disable()
+            except Exception as e:  # noqa: BLE001
+                error = e
+            try:
+                actual = bool(a.is_enabled())
             except Exception:  # noqa: BLE001
                 actual = not on
-            self.autostart.setChecked(actual)
+            return actual, error
+        self._run_autostart(change, op=True)
+
+    @Slot(int, object, object)
+    def _autostart_done(self, gen: int, result: Any, error: Any) -> None:
+        if gen != self._autostart_gen:
+            return       # answer of a job that already timed out
+        self._autostart_timer.stop()
+        if self.autostart is None:
+            return
+        self.autostart.setEnabled(True)
+        if error is not None or result is None:   # the query itself failed: leave the switch as it is
+            return
+        actual, op_error = result
+        if op_error is not None:
+            self.c.error.emit(f"Start with Windows: {op_error}")
+        self.autostart.setChecked(actual)
+
+    def _autostart_timed_out(self) -> None:
+        self._autostart_gen += 1     # ignore the late answer
+        if self.autostart is not None:
+            self.autostart.setEnabled(True)
+            if self._autostart_op:
+                self.autostart.setChecked(not self.autostart.isChecked())   # undo the optimistic flip
+        if self._autostart_op:
+            self.c.error.emit("Start with Windows: the Windows Task Scheduler did not respond. Try again later.")
 
     def _curve_clicked(self, on: bool) -> None:
         if on and not self.confirm("Experimental fan curve writes", CURVE_WARNING):

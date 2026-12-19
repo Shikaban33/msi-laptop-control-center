@@ -33,6 +33,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from .. import winpaths
 from .snapshot import GpuStats
 
 log = logging.getLogger(__name__)
@@ -63,12 +64,14 @@ class _Memory(ctypes.Structure):
 
 
 def nvml_candidate_paths() -> list[str]:
-    paths = []
-    sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-    paths.append(os.path.join(sysroot, "System32", "nvml.dll"))
-    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
-    paths.append(os.path.join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll"))
-    return paths
+    """System32\\nvml.dll, then Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll.
+
+    The folders come from the OS (GetSystemDirectoryW / SHGetKnownFolderPath), never from environment
+    variables: the elevated process inherits those from the user-writable HKCU\\Environment.
+    """
+    sysdir = winpaths.system_dir() or winpaths.DEFAULT_SYSTEM_DIR
+    pf = winpaths.program_files_dir() or winpaths.DEFAULT_PROGRAM_FILES_DIR
+    return [os.path.join(sysdir, "nvml.dll"), os.path.join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll")]
 
 
 def _default_loader() -> Any | None:
@@ -124,7 +127,7 @@ class NvmlLib:
         if self._dll is None:
             try:
                 self._dll = self._loader()
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001 - OSError, or anything a half-installed driver throws
                 log.info("NVML not loadable: %r", exc)
                 self._dll = None
             if self._dll is None:
@@ -243,12 +246,18 @@ class PnpPowerProbe:
     """Reports whether the NVIDIA display adapter is in D0 using PnP data (does not wake the GPU).
 
     Returns True (D0 / awake), False (D1..D3 / asleep) or None (unknown / unsupported).
+
+    After a failure (no NVIDIA adapter present, e.g. disabled in Device Manager or mid driver update)
+    it stays quiet and tries again every `retry_s` seconds, so a re-enabled dGPU is picked up.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, retry_s: float = 60.0) -> None:
         self._cfg: Any | None = None
         self._devinst = ctypes.c_ulong(0)
         self._failed = os.name != "nt"
+        self._clock = clock
+        self.retry_s = retry_s
+        self._retry_at: float | None = None   # None while _failed: permanent (off Windows)
         self._key = _DEVPROPKEY()
         ctypes.memmove(self._key.fmtid, _DEVPKEY_POWERDATA_FMTID_LE, 16)
         self._key.pid = _DEVPKEY_POWERDATA_PID
@@ -260,7 +269,7 @@ class PnpPowerProbe:
         self._misses = 0  # consecutive failed queries; give up after a few (setup enumerates devices)
 
     def _setup(self) -> bool:
-        cfg = ctypes.WinDLL("cfgmgr32")
+        cfg = winpaths.load_system_dll("cfgmgr32.dll")
         flags = _CM_GETIDLIST_FILTER_CLASS | _CM_GETIDLIST_FILTER_PRESENT
         n = ctypes.c_ulong(0)
         if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(n), _DISPLAY_CLASS_GUID, flags) != 0 or n.value == 0:
@@ -276,12 +285,19 @@ class PnpPowerProbe:
         self._cfg = cfg
         return True
 
+    def _give_up(self) -> None:
+        self._failed = True
+        self._cfg = None
+        self._retry_at = self._clock() + self.retry_s
+
     def __call__(self) -> bool | None:
         if self._failed:
-            return None
+            if self._retry_at is None or self._clock() < self._retry_at:
+                return None
+            self._failed, self._retry_at, self._misses = False, None, 0
         try:
             if self._cfg is None and not self._setup():
-                self._failed = True
+                self._give_up()
                 return None
             self._size.value = ctypes.sizeof(self._buf)
             rc = self._cfg.CM_Get_DevNode_PropertyW(self._devinst, ctypes.byref(self._key), ctypes.byref(self._ptype),
@@ -290,14 +306,14 @@ class PnpPowerProbe:
                 self._cfg = None  # devnode may have been re-enumerated: locate again next time
                 self._misses += 1
                 if self._misses >= 5:
-                    self._failed = True  # do not re-enumerate display devices on every tick forever
+                    self._give_up()  # do not re-enumerate display devices on every tick
                 return None
             self._misses = 0
             state = self._state.value  # CM_POWER_DATA.PD_MostRecentPowerState
             return None if state == 0 else state == _POWER_DEVICE_D0
-        except (OSError, AttributeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - probe is optional
             log.info("PnP power probe unavailable: %r", exc)
-            self._failed = True
+            self._give_up()
             return None
 
 

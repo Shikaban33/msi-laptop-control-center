@@ -72,7 +72,8 @@ def icon(name: str, color: str = theme.MUTED, active_color: str = theme.TEXT, si
 
 
 def app_pixmap(size: int = 64, text: str | None = None) -> QPixmap:
-    """The app/tray badge: a red rounded square with a stylised dragon-claw slash, or `text`.
+    """The app/tray badge ("Airflow"): three red air streams on a dark rounded square, or `text`
+    (white on the red badge, for the tray's temperature mode).
 
     Called rarely (startup, or when the tray's integer temperature changes), not cached.
     """
@@ -82,9 +83,9 @@ def app_pixmap(size: int = 64, text: str | None = None) -> QPixmap:
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     r = QRectF(0, 0, size, size).adjusted(size * 0.04, size * 0.04, -size * 0.04, -size * 0.04)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(theme.ACCENT))
-    p.drawRoundedRect(r, size * 0.22, size * 0.22)
     if text:
+        p.setBrush(QColor(theme.ACCENT))
+        p.drawRoundedRect(r, size * 0.22, size * 0.22)
         f = QFont(theme.FONT_FAMILY)
         f.setBold(True)
         f.setPixelSize(int(size * (0.58 if len(text) <= 2 else 0.44)))
@@ -92,14 +93,20 @@ def app_pixmap(size: int = 64, text: str | None = None) -> QPixmap:
         p.setPen(QColor("#ffffff"))
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
     else:
+        p.setBrush(QColor(theme.BG))
+        p.drawRoundedRect(r, size * 0.22, size * 0.22)
+        k = size / 64   # drawn on a 64-unit grid
         path = QPainterPath()
-        s = size
-        for i in range(3):
-            x = s * (0.28 + 0.17 * i)
-            path.moveTo(x, s * 0.76)
-            path.cubicTo(x + s * 0.02, s * 0.5, x + s * 0.08, s * 0.36, x + s * 0.2, s * 0.24)
-        pen_c = QColor("#ffffff")
-        p.setPen(QPen(pen_c, s * 0.075, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        path.moveTo(13 * k, 24 * k)                       # top stream, curling up
+        path.lineTo(38 * k, 24 * k)
+        path.cubicTo(45 * k, 24 * k, 46 * k, 14 * k, 39 * k, 14 * k)
+        path.moveTo(13 * k, 34 * k)                       # middle stream
+        path.lineTo(50 * k, 34 * k)
+        path.moveTo(13 * k, 44 * k)                       # bottom stream, curling down
+        path.lineTo(36 * k, 44 * k)
+        path.cubicTo(43 * k, 44 * k, 44 * k, 54 * k, 37 * k, 54 * k)
+        pen = QPen(QColor(theme.ACCENT), 4.5 * k, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
     p.end()

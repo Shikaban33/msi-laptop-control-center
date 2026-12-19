@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -438,10 +438,12 @@ class StatsOverlay(QWidget):
             lab = QLabel(label if self._cfg["show_headers"] else row_label(m))
             lab.setObjectName("OvLabel")
             val = QLabel(fmt.NA)
+            val.setTextFormat(Qt.TextFormat.PlainText)   # may show a process name
             val.setObjectName("OvValue")
             val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             val.setMinimumWidth(fm.horizontalAdvance("0" * _VALUE_CHARS.get(m, _DEFAULT_VALUE_CHARS)))
             unit = QLabel("")
+            unit.setTextFormat(Qt.TextFormat.PlainText)
             unit.setObjectName("OvUnit")
             unit.setMinimumWidth(fm.horizontalAdvance("0" * 3))
             self.grid.addWidget(lab, r, 0)
@@ -600,6 +602,7 @@ class SaveLayoutDialog(QDialog):
         self.include_position.setEnabled(cfg.get("position") is not None)
         lay.addWidget(self.include_position)
         self.error = QLabel("")
+        self.error.setTextFormat(Qt.TextFormat.PlainText)   # errors quote the typed name
         self.error.setObjectName("Muted")
         lay.addWidget(self.error)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -650,6 +653,7 @@ class OverlaySettingsDialog(QDialog):
             lrow.addWidget(b)
         lay.addLayout(lrow)
         self.layout_error = QLabel("")
+        self.layout_error.setTextFormat(Qt.TextFormat.PlainText)   # errors quote the layout name
         self.layout_error.setObjectName("Muted")
         self.layout_error.hide()
         lay.addWidget(self.layout_error)
@@ -860,6 +864,7 @@ class OverlaySettingsDialog(QDialog):
     def confirm_delete(self, name: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Question, "Delete overlay layout", f"Delete the layout \"{name}\"?",
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)   # the layout name is user-chosen: never HTML
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         return box.exec() == QMessageBox.StandardButton.Yes
 
@@ -908,6 +913,22 @@ class OverlayManager(QObject):
         self._shut_down = False
         controller.settings_changed.connect(self._apply)
         self._apply(controller.settings)
+        # A monitor unplugged / primary display changed: put the overlay back onto a screen that exists.
+        gui = QGuiApplication.instance()
+        if gui is not None:
+            gui.screenRemoved.connect(self._screens_changed)
+            gui.primaryScreenChanged.connect(self._screens_changed)
+
+    def _screens_changed(self, *_screen: Any) -> None:
+        # Deferred: the remaining screens' geometry is only final once the event has been handled.
+        QTimer.singleShot(0, self._replace)
+
+    def _replace(self) -> None:
+        try:
+            if not self._shut_down and self.widget is not None and self.widget.isVisible():
+                self.widget.place()
+        except RuntimeError:   # widget already deleted (app quitting)
+            pass
 
     @property
     def enabled(self) -> bool:

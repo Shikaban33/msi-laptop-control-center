@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 
 # ============================================================================================ topology
 RELATION_PROCESSOR_CORE = 0
+#: Largest GetLogicalProcessorInformationEx buffer accepted (a garbage size must not allocate gigabytes).
+MAX_TOPOLOGY_BYTES = 1 << 20
 LTP_PC_SMT = 0x1
 
 
@@ -116,13 +118,15 @@ def read_topology(kernel32: Any = None) -> CpuTopology | None:
         k32 = kernel32 if kernel32 is not None else ctypes.WinDLL("kernel32.dll")
         length = ctypes.c_ulong(0)
         k32.GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, None, ctypes.byref(length))
-        if length.value == 0:
+        if length.value == 0 or length.value > MAX_TOPOLOGY_BYTES:
+            if length.value:
+                log.warning("CPU topology: implausible buffer size %d", length.value)
             return None
         buf = ctypes.create_string_buffer(length.value)
         if not k32.GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf, ctypes.byref(length)):
             return None
-        topo = parse_core_buffer(buf.raw[: length.value])
-    except (OSError, AttributeError, ValueError, struct.error) as e:
+        topo = parse_core_buffer(buf.raw[: min(length.value, len(buf))])
+    except Exception as e:  # noqa: BLE001 - optional (dashboard layout only): never stop the app
         log.warning("CPU topology unavailable: %s", e)
         return None
     return topo if topo.cores else None
@@ -350,11 +354,15 @@ class WindowsProcessorTuning(ProcessorTuning):
         """`powrprof` / `kernel32` can be injected (tests); by default they are loaded lazily."""
         import ctypes
 
-        from .powerplan import _guid_type
+        from .powerplan import _guid_type, declare_local_free
+        from .winpaths import load_system_dll
         self._ct = ctypes
         self._GUID = _guid_type()
-        self._pp = powrprof if powrprof is not None else ctypes.WinDLL("powrprof.dll")
-        self._k32 = kernel32 if kernel32 is not None else ctypes.WinDLL("kernel32.dll")
+        self._pp = powrprof if powrprof is not None else load_system_dll("powrprof.dll")
+        if kernel32 is None:
+            kernel32 = ctypes.WinDLL("kernel32.dll")
+            declare_local_free(kernel32)
+        self._k32 = kernel32
         self._sub = self._to_guid(SUB_PROCESSOR)
         self._guids = {k: self._to_guid(g) for k, g in SETTINGS.items()}
 
@@ -381,6 +389,18 @@ class WindowsProcessorTuning(ProcessorTuning):
         return name, self._to_guid(name)
 
     def read(self, scheme: str | None = None) -> Values:
+        out: Values = {}
+        for key, (ac, dc) in self._read_present(scheme).items():
+            lo, hi = RANGES[key]
+            if lo <= ac <= hi and lo <= dc <= hi:
+                out[key] = (ac, dc)
+            else:
+                log.warning("processor setting %s has an out-of-range value (%s, %s); not shown", key, ac, dc)
+        return out
+
+    def _read_present(self, scheme: str | None = None) -> Values:
+        """Raw (AC, DC) values of every setting Windows answers for. A setting answering with an
+        unexpected error code is skipped (logged); only access denied fails the whole read."""
         ct = self._ct
         _name, scheme_g = self._scheme_guid(scheme)
         out: Values = {}
@@ -392,8 +412,11 @@ class WindowsProcessorTuning(ProcessorTuning):
                                                  ct.byref(dc))
             if rc1 == ERROR_FILE_NOT_FOUND or rc2 == ERROR_FILE_NOT_FOUND:
                 continue   # setting not present on this system
+            if ERROR_ACCESS_DENIED in (rc1, rc2):
+                raise CpuTuningError(_error_text(f"reading {key}", ERROR_ACCESS_DENIED))
             if rc1 != ERROR_SUCCESS or rc2 != ERROR_SUCCESS:
-                raise CpuTuningError(_error_text(f"reading {key}", rc1 or rc2))
+                log.warning("%s; setting skipped", _error_text(f"reading {key}", rc1 or rc2))
+                continue
             out[key] = (int(ac.value), int(dc.value))
         return out
 
@@ -401,7 +424,7 @@ class WindowsProcessorTuning(ProcessorTuning):
         ct = self._ct
         writes = _normalize_writes(values)
         name, scheme_g = self._scheme_guid(scheme)      # captured once: every write goes to this plan
-        present = self.read(name)
+        present = self._read_present(name)
         written = False
         error: CpuTuningError | None = None
         try:
@@ -453,7 +476,7 @@ def create_cpu_tuning(backend_name: str) -> ProcessorTuning | None:
         return None
     try:
         return WindowsProcessorTuning()
-    except OSError as e:
+    except Exception as e:  # noqa: BLE001 - DLL or export missing after a Windows update: hide the card
         log.warning("Windows processor power API unavailable: %s", e)
         return None
 

@@ -472,14 +472,15 @@ def test_access_denied_elevation_cancelled_continues_limited(monkeypatch):
 def test_review_unreachable_primary_is_reported(tmp_path, _qt_application):
     """Lock held by a live owner that does not answer (hung, or its pipe is not reachable):
     acquire() must say so instead of pretending the window was shown, and must not steal the lock."""
-    from PySide6.QtCore import QLockFile
     name = f"msilcc-test-{time.monotonic_ns()}"
-    held = QLockFile(str(tmp_path / f"{name}.lock"))
-    assert held.tryLock(0)
+    held = appmod._NamedMutexLock(name)          # a live owner without an activation server
+    assert held.try_lock()
     try:
         second = appmod._make_single_instance(name, tmp_path)
         assert second.acquire() is False and second.reached is False
-        assert held.isLocked() and (tmp_path / f"{name}.lock").exists()
+        assert held.is_locked()
+        second.release()                         # releasing a non-owner never frees the owner's lock
+        assert appmod._make_single_instance(name, tmp_path).acquire() is False
     finally:
         held.unlock()
 
@@ -492,6 +493,163 @@ def test_review_leftover_lock_file_does_not_block_start(tmp_path, _qt_applicatio
         assert inst.acquire() is True
     finally:
         inst.release()
+
+
+def test_single_instance_uses_no_files(tmp_path, _qt_application):
+    """The lock is a named kernel mutex: nothing is created, and an old lock file is left untouched."""
+    name = f"msilcc-test-{time.monotonic_ns()}"
+    old = tmp_path / f"{name}.lock"
+    old.write_text("123\n", encoding="utf-8")
+    lock_dir = tmp_path / "missing"                       # not even created
+    inst = appmod._make_single_instance(name, lock_dir)
+    try:
+        assert inst.acquire() is True
+        assert not lock_dir.exists()
+    finally:
+        inst.release()
+    assert old.read_text(encoding="utf-8") == "123\n"     # not deleted, not rewritten
+    again = appmod._make_single_instance(name, lock_dir)
+    assert again.acquire() is True                        # released => free again
+    again.release()
+
+
+class FakeLock:
+    held: set = set()
+
+    def __init__(self, name, _dir):
+        self.name, self.mine = name, False
+
+    def try_lock(self):
+        if self.name in FakeLock.held:
+            return False
+        FakeLock.held.add(self.name)
+        self.mine = True
+        return True
+
+    def is_locked(self):
+        return self.mine
+
+    def unlock(self):
+        if self.mine:
+            FakeLock.held.discard(self.name)
+            self.mine = False
+
+
+def test_single_instance_injectable_lock_and_squatter_check(tmp_path, _qt_application):
+    name = f"msilcc-test-{time.monotonic_ns()}"
+    first = appmod._make_single_instance(name, tmp_path, lock_factory=FakeLock)
+    hits, checked = [], []
+    first.activated.connect(lambda: hits.append(1))
+    assert first.acquire() is True
+    try:
+        # A pipe server that is not a genuine instance (squatter): treated as "not reached".
+        squat = appmod._make_single_instance(name, tmp_path, lock_factory=FakeLock,
+                                             server_check=lambda h: checked.append(h) or False)
+        assert squat.acquire() is False and squat.reached is False and checked
+        ok = appmod._make_single_instance(name, tmp_path, lock_factory=FakeLock, server_check=lambda h: True)
+        assert ok.acquire() is False and ok.reached is True
+        assert _pump(_qt_application, lambda: hits)
+    finally:
+        first.release()
+    assert not FakeLock.held
+
+
+def test_same_program_server_own_process_and_garbage():
+    import sys
+    if sys.platform != "win32":
+        assert appmod.same_program_server(0) is True
+        return
+    assert appmod.same_program_server(0) is False          # not a pipe handle: not verified
+
+
+# --- session end (logoff / shutdown) ---------------------------------------------------------------
+
+def test_end_session_saves_and_restores_once():
+    order = []
+
+    class Ctl:
+        def shutdown(self):
+            order.append("shutdown")
+
+    class Handles:
+        controller = Ctl()
+
+    class Store:
+        def flush(self):
+            order.append("flush")
+
+    b = CountingMock()
+    b.open()
+    closer = appmod.BackendCloser(b)
+    appmod.end_session(Handles(), Store(), closer, lambda: order.append("quit"))
+    assert order == ["shutdown", "flush", "quit"] and b.closes == 1
+    closer()                                                # normal exit path afterwards: no second close
+    assert b.closes == 1
+
+
+def test_session_end_signal_wired_in_main(monkeypatch):
+    slots, seen = [], {}
+    real = appmod._connect_session_end
+    monkeypatch.setattr(appmod, "_connect_session_end", lambda app, slot: slots.append(slot) or real(app, slot))
+
+    def on_ready(h):
+        slots[0](None)               # what the commitDataRequest(QSessionManager) connection calls
+        seen["closes"] = [b.closes for b in CountingMock.instances]
+
+    assert run(["--mock"], on_ready=on_ready) == 0
+    assert len(slots) == 1
+    assert seen["closes"] == [1]                              # backend closed at session end
+    assert [b.closes for b in CountingMock.instances] == [1]  # and not again on exit
+
+
+# --- settings never block startup --------------------------------------------------------------------
+
+@pytest.mark.parametrize("content", [
+    b"[" * 200_000 + b"]" * 200_000,                       # RecursionError in json
+    b'{"temp_unit": "' + b"x" * (config.MAX_SETTINGS_BYTES + 10) + b'"}',   # > 1 MB
+    b"\xff\xfe garbage",
+])
+def test_app_starts_with_hostile_settings_file(config_dir, content):
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "settings.json").write_bytes(content)
+    seen = {}
+    assert run(["--mock"], on_ready=lambda h: seen.setdefault("unit", h.controller.settings["temp_unit"])) == 0
+    assert seen["unit"] == "C"
+    assert (config_dir / "settings.json.bak").read_bytes() == content
+
+
+def test_app_starts_when_validation_raises(config_dir, monkeypatch):
+    config.save({"temp_unit": "F"})
+
+    def boom(*a, **k):
+        raise TypeError("unexpected validator failure")
+    monkeypatch.setattr(config, "validate", boom)
+    seen = {}
+    assert run(["--mock"], on_ready=lambda h: seen.setdefault("unit", h.controller.settings["temp_unit"])) == 0
+    assert seen["unit"] == "C"
+
+
+def test_curve_writes_reset_notice_shown(config_dir, monkeypatch):
+    s = config.default_settings()
+    s["experimental_curve_writes"] = True
+    config.save(s)
+
+    class NoRecord:
+        def get(self):
+            return None
+
+        def set(self, d):
+            raise AssertionError("not elevated: must not write the record")
+
+    monkeypatch.setattr(config, "default_hash_store", lambda: NoRecord())
+    errors, f = [], factory()
+
+    def on_ready(h):
+        h.controller.error.connect(errors.append)
+    assert run(["--mock"], backend_factory=f, on_ready=on_ready) == 0
+    assert f.calls == [("mock", True, False)]               # the backend never got curve writes
+    assert errors == [config.CURVE_WRITES_RESET_NOTICE]
+    assert config.load()["experimental_curve_writes"] is False
 
 
 def test_review_relaunch_quotes_arguments_safely():

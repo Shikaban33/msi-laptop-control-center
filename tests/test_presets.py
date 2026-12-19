@@ -1,4 +1,4 @@
-﻿"""Built-in system presets (Eco / Normal / High / Extreme): values, apply order, fallbacks, UI.
+"""Built-in system presets (Eco / Normal / High / Extreme): values, apply order, fallbacks, UI.
 
 Mock stack only: MockBackend, MockPowerPlans, MockProcessorTuning. Nothing real is touched."""
 import dataclasses
@@ -243,7 +243,7 @@ def test_card_renders_and_click_applies(app, make_ui):
     assert h.backend.get_state().shift_mode is ShiftMode.BALANCED   # not Super Battery: it stops the GPU fan
     assert h.tuning.values["PERFBOOSTMODE"] == (0, 0)
     toast = h.window.toast   # window not shown in tests: check what the toast was given
-    assert toast.property("kind") == "info" and toast.label.text().startswith("Eco preset applied")
+    assert toast.property("kind") == "info" and toast.label.text().startswith("Eco Plus preset applied")
     # the presets card is the first card of the page (above the performance mode cards)
     modes = next(iter(perf.mode_cards.values())).parentWidget()
     assert 0 <= perf.layout_.indexOf(card) < perf.layout_.indexOf(modes)
@@ -252,7 +252,7 @@ def test_card_renders_and_click_applies(app, make_ui):
 def test_tray_presets_submenu(app, make_ui):
     h = make_ui()
     t = h.tray
-    assert [a.text() for a in t.preset_menu.actions() if a.isVisible()] == ["Eco", "Normal", "High", "Extreme"]
+    assert [a.text() for a in t.preset_menu.actions() if a.isVisible()] == ["Eco Plus", "Normal", "High", "Extreme"]
     t.preset_actions["high"].trigger()
     settle(app, h.controller)
     assert h.controller.settings["active_preset"] == "high"

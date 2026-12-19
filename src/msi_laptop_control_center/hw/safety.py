@@ -84,14 +84,33 @@ def validate_curve_points(caps: Capabilities, points: object, fan: str) -> tuple
     # curve like (84 C, 0 %), (100 C, 70 %) passes every per-point check above but would leave the
     # fan off up to 99 C, so check the speed that is actually in effect at HIGH_TEMP_C.
     # (Point 0 has no threshold register on MSI ECs: its speed applies from 0 C.)
+    effective = _effective_at_high_temp(pts)
+    if pts and effective < floor:
+        raise SafetyError(f"{fan} curve: only {effective}% in effect at {HIGH_TEMP_C} C, "
+                          f"the fan must run at least {floor}% from {HIGH_TEMP_C} C up")
+    # The last curve point is not verified to be used by the EC (the factory table's last point looks
+    # unused, see hw/ec_map.py). Until it is, the floor must also hold without it: otherwise a curve
+    # that is 0 % everywhere except its last point would pass, and the fans could stay off when hot.
+    if len(pts) >= 2:
+        if pts[-2].speed_pct < floor:
+            raise SafetyError(f"{fan} curve: the second-to-last point must be at least {floor}% "
+                              f"(the last point may be ignored by the EC)")
+        effective = _effective_at_high_temp(pts[:-1])
+        if effective < floor:
+            raise SafetyError(f"{fan} curve: without the last point only {effective}% is in effect at "
+                              f"{HIGH_TEMP_C} C; the fan must run at least {floor}% from {HIGH_TEMP_C} C up "
+                              f"even if the EC ignores the last point")
+    return pts
+
+
+def _effective_at_high_temp(pts: tuple[FanCurvePoint, ...]) -> int:
+    """Speed the EC applies at HIGH_TEMP_C: that of the last point whose threshold is <= HIGH_TEMP_C
+    (point 0 has no threshold: it applies from 0 C)."""
     effective = pts[0].speed_pct if pts else 0
     for p in pts[1:]:
         if p.temp_c <= HIGH_TEMP_C:
             effective = p.speed_pct
-    if pts and effective < floor:
-        raise SafetyError(f"{fan} curve: only {effective}% in effect at {HIGH_TEMP_C} C, "
-                          f"the fan must run at least {floor}% from {HIGH_TEMP_C} C up")
-    return pts
+    return effective
 
 
 def validate_curve(caps: Capabilities, curve: object) -> FanCurve:

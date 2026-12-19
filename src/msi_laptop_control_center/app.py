@@ -93,16 +93,24 @@ class SizeRotatingFileHandler(logging.FileHandler):
 
     Same behaviour as `logging.handlers.RotatingFileHandler` for our needs, without importing
     logging.handlers (socket, pickle, queue...) on the startup path.
+
+    The (elevated) app never opens or renames a log file when `root` (default: the log folder) or
+    anything below it is a junction/symbolic link (`config.no_reparse_points`): such records are dropped.
     """
 
-    def __init__(self, path: Path, max_bytes: int, backups: int) -> None:
+    def __init__(self, path: Path, max_bytes: int, backups: int, root: Path | None = None) -> None:
         super().__init__(path, encoding="utf-8", delay=True)
         self.max_bytes, self.backups = max_bytes, backups
+        self._root = Path(root) if root is not None else Path(path).parent
         try:
             if path.stat().st_size >= max_bytes:
                 self._rotate()
         except OSError:
             pass
+
+    def _safe(self, *paths: str) -> bool:
+        from .config import no_reparse_points
+        return all(no_reparse_points(Path(p), self._root) for p in paths)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -110,6 +118,8 @@ class SizeRotatingFileHandler(logging.FileHandler):
                 self._rotate()
         except (OSError, ValueError):
             pass
+        if self.stream is None and not self._safe(self.baseFilename):
+            return    # never (re)open a log file behind a junction/symlink
         super().emit(record)
 
     def _rotate(self) -> None:
@@ -117,6 +127,8 @@ class SizeRotatingFileHandler(logging.FileHandler):
             self.stream.close()
             self.stream = None  # type: ignore[assignment]  # reopened lazily (delay=True)
         base = self.baseFilename
+        if not self._safe(base, *(f"{base}.{i}" for i in range(1, self.backups + 1))):
+            return
         for i in range(self.backups - 1, 0, -1):
             if os.path.exists(f"{base}.{i}"):
                 os.replace(f"{base}.{i}", f"{base}.{i + 1}")
@@ -124,16 +136,24 @@ class SizeRotatingFileHandler(logging.FileHandler):
             os.replace(base, f"{base}.1")
 
 
-def setup_logging(level: str, directory: Path) -> Path | None:
-    """Rotating file log (512 KB x 3) + stderr when there is a console. Returns the log path."""
+def setup_logging(level: str, directory: Path | None) -> Path | None:
+    """Rotating file log (512 KB x 3) + stderr when there is a console. Returns the log path.
+
+    `directory` None (the config folder could not be determined): stderr only."""
     teardown_logging()
     root = logging.getLogger()
     root.setLevel(getattr(logging, level, logging.INFO))
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s [%(threadName)s] %(name)s: %(message)s")
-    path: Path | None = directory / LOG_FILE
+    path: Path | None = directory / LOG_FILE if directory is not None else None
+    from .config import no_reparse_points
     try:
+        if directory is None or path is None:
+            raise OSError("the settings folder could not be determined")
+        # The config folder (parent of the log folder) is user-writable: refuse junctions/symlinks there.
+        if not no_reparse_points(directory / LOG_FILE, directory.parent):
+            raise OSError("the log folder is a junction/symbolic link")
         directory.mkdir(parents=True, exist_ok=True)
-        fh: logging.Handler = SizeRotatingFileHandler(path, LOG_MAX_BYTES, LOG_BACKUPS)
+        fh: logging.Handler = SizeRotatingFileHandler(path, LOG_MAX_BYTES, LOG_BACKUPS, root=directory.parent)
         fh.setFormatter(fmt)
         _handlers.append(fh)
     except OSError as e:
@@ -323,6 +343,28 @@ def mock_collector_factory(backend: Backend, _policy: Any) -> Any:
     return Collector(backend, gpu=GpuMonitor(policy=GpuPolicy.OFF), **kw)
 
 
+class _MemorySettingsStore:
+    """Stand-in for `config.SettingsStore` when the settings folder cannot be used: defaults, no file."""
+
+    path = "(not saved)"
+    curve_writes_reset = False
+    dropped_legacy: list[str] = []
+
+    def __init__(self) -> None:
+        self.settings: dict[str, Any] = {}
+
+    def load(self) -> dict[str, Any]:
+        from .config import default_settings
+        self.settings = default_settings()
+        return dict(self.settings)
+
+    def schedule(self, settings: dict[str, Any]) -> None:
+        self.settings = dict(settings)
+
+    def flush(self) -> bool:
+        return False
+
+
 # --- crash safety ----------------------------------------------------------------------------------
 
 class CrashHandler:
@@ -388,13 +430,127 @@ def instance_name(cfg_dir: Path) -> str:
     return f"msilcc-{digest:08x}"
 
 
-def _make_single_instance(name: str, lock_dir: Path, *, defer_listen: bool = False) -> Any:
+class _NamedMutexLock:
+    """Windows: a named kernel mutex in the session namespace decides who is first. No file is involved
+    (a lock file in the user-writable config folder could be redirected by a junction), and the OS
+    frees the mutex when the owning process dies, so there are no stale locks."""
+
+    def __init__(self, name: str) -> None:
+        self._name = "Local\\" + name
+        self._handle: Any = None
+
+    def try_lock(self) -> bool:
+        if self._handle is not None:
+            return True
+        import win32api  # type: ignore[import-not-found]
+        import win32event  # type: ignore[import-not-found]
+        import winerror  # type: ignore[import-not-found]
+        handle = win32event.CreateMutex(None, False, self._name)
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            handle.Close()
+            return False
+        self._handle = handle
+        return True
+
+    def is_locked(self) -> bool:
+        return self._handle is not None
+
+    def unlock(self) -> None:
+        if self._handle is not None:
+            handle, self._handle = self._handle, None
+            handle.Close()
+
+
+class _QtFileLock:
+    """Other platforms (development only): QLockFile in `lock_dir`."""
+
+    def __init__(self, name: str, lock_dir: Path) -> None:
+        from PySide6.QtCore import QLockFile
+        self._dir = lock_dir
+        self._lock = QLockFile(str(lock_dir / f"{name}.lock"))
+        self._lock.setStaleLockTime(0)   # stale only when the owning process is gone
+
+    def try_lock(self) -> bool:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        return bool(self._lock.tryLock(0))
+
+    def is_locked(self) -> bool:
+        return bool(self._lock.isLocked())
+
+    def unlock(self) -> None:
+        if self._lock.isLocked():
+            self._lock.unlock()
+
+
+def _pipe_server_pid(native_handle: int) -> int | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    pid = wintypes.ULONG()
+    ok = ctypes.windll.kernel32.GetNamedPipeServerProcessId(wintypes.HANDLE(native_handle), ctypes.byref(pid))
+    return int(pid.value) if ok else None
+
+
+def _process_image(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not k32.QueryFullProcessImageNameW(wintypes.HANDLE(h), 0, buf, ctypes.byref(size)):
+            return None
+        return buf.value
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
+
+
+def same_program_server(native_handle: int) -> bool:
+    """True if the process serving the activation pipe runs a program from the same folder as we do
+    (same folder rather than same file: in development pythonw.exe and python.exe both qualify).
+
+    Anyone in the session can create a pipe with our name first; a launch must not treat such a
+    squatter as the running instance. Off Windows: always True."""
+    if sys.platform != "win32":
+        return True
+    try:
+        pid = _pipe_server_pid(native_handle)
+        if pid is None:
+            return False
+        if pid == os.getpid():
+            return True
+        theirs, ours = _process_image(pid), _process_image(os.getpid()) or sys.executable
+        if not theirs:
+            return False
+        folder = lambda p: os.path.normcase(os.path.dirname(os.path.realpath(p)))  # noqa: E731
+        return folder(theirs) == folder(ours)
+    except Exception:  # noqa: BLE001
+        log.exception("could not verify the single-instance server")
+        return False
+
+
+def _make_single_instance(name: str, lock_dir: Path, *, defer_listen: bool = False,
+                          lock_factory: Callable[[str, Path], Any] | None = None,
+                          server_check: Callable[[int], bool] | None = None) -> Any:
     """`defer_listen`: start the activation server from the event loop (keeps QtNetwork off the
-    startup path). Later launches retry for 2 s, so the short window without a server is harmless."""
-    from PySide6.QtCore import QLockFile, QObject, QTimer, Signal
+    startup path). Later launches retry for 2 s, so the short window without a server is harmless.
+
+    lock_factory: (name, lock_dir) -> lock with try_lock() / is_locked() / unlock(); default: a named
+    mutex on Windows (`lock_dir` unused), QLockFile elsewhere. server_check: (native pipe handle) ->
+    whether the pipe server is a genuine instance (default `same_program_server`). Test hooks."""
+    from PySide6.QtCore import QObject, QTimer, Signal
+
+    if lock_factory is None:
+        lock_factory = (lambda n, _d: _NamedMutexLock(n)) if sys.platform == "win32" else _QtFileLock
+    check = server_check or same_program_server
 
     class SingleInstance(QObject):
-        """QLockFile decides who is first (Windows lets several QLocalServers share a pipe name);
+        """The lock decides who is first (Windows lets several QLocalServers share a pipe name);
         the QLocalServer lets later launches ask the first one to show its window."""
 
         activated = Signal()
@@ -402,39 +558,25 @@ def _make_single_instance(name: str, lock_dir: Path, *, defer_listen: bool = Fal
         def __init__(self) -> None:
             super().__init__()
             self.name = name
-            self._lock = QLockFile(str(lock_dir / f"{name}.lock"))
-            self._lock.setStaleLockTime(0)   # stale only when the owning process is gone
+            self._lock = lock_factory(name, lock_dir)
             self._server: Any = None
             #: After acquire() returned False: whether the running instance answered.
             self.reached = False
 
         def acquire(self) -> bool:
             """True: we are the primary instance. False: another one runs and was asked to show."""
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            if self._lock.tryLock(0):
+            if self._lock.try_lock():
                 if defer_listen:
                     QTimer.singleShot(0, self._listen)
                 else:
                     self._listen()
                 return True
             self.reached = self.signal_primary()
-            # Nobody answered: either the lock is a leftover whose pid was reused by an unrelated
-            # process (Qt then considers it alive), or the primary cannot be reached (e.g. it is
-            # hung). On Windows the owner keeps the lock file open, so removing it only succeeds for
-            # a leftover; then we simply become the primary.
-            if (not self.reached and sys.platform == "win32" and self._lock.removeStaleLockFile()
-                    and self._lock.tryLock(0)):
-                log.warning("removed a stale instance lock (%s.lock)", self.name)
-                if defer_listen:
-                    QTimer.singleShot(0, self._listen)
-                else:
-                    self._listen()
-                return True
             return False
 
         def _listen(self) -> None:
             from PySide6.QtNetwork import QLocalServer
-            if not self._lock.isLocked():
+            if not self._lock.is_locked():
                 return    # released before the deferred start ran
             QLocalServer.removeServer(self.name)
             srv = QLocalServer(self)
@@ -462,7 +604,11 @@ def _make_single_instance(name: str, lock_dir: Path, *, defer_listen: bool = Fal
                 sock = QLocalSocket()
                 sock.connectToServer(self.name)
                 if sock.waitForConnected(200):
-                    sock.disconnectFromServer()
+                    genuine = check(int(sock.socketDescriptor()))
+                    sock.disconnectFromServer()     # never send anything over the pipe
+                    if not genuine:
+                        log.warning("the single-instance pipe is served by another program; ignoring it")
+                        return False
                     return True
                 if time.monotonic() >= end:
                     log.warning("could not reach the running instance: %s", sock.errorString())
@@ -473,10 +619,31 @@ def _make_single_instance(name: str, lock_dir: Path, *, defer_listen: bool = Fal
             if self._server is not None:
                 self._server.close()
                 self._server = None
-            if self._lock.isLocked():
-                self._lock.unlock()
+            self._lock.unlock()
 
     return SingleInstance()
+
+
+def _connect_session_end(app: Any, slot: Callable[..., None]) -> None:
+    """Qt emits commitDataRequest for WM_QUERYENDSESSION (logoff / shutdown / restart)."""
+    app.commitDataRequest.connect(slot)
+
+
+def end_session(handles: Any, store: Any, closer: Callable[[], None], quit_app: Callable[[], None]) -> None:
+    """Windows is ending the session (logoff / shutdown / restart): stop telemetry, save settings and
+    restore firmware fan control now, then quit. Every step is idempotent with the normal exit path."""
+    log.info("session is ending: saving settings and restoring firmware fan control")
+    try:
+        if handles is not None:
+            handles.controller.shutdown()
+    except Exception:  # noqa: BLE001
+        log.exception("controller shutdown at session end failed")
+    try:
+        store.flush()
+    except Exception:  # noqa: BLE001
+        log.exception("settings flush at session end failed")
+    closer()
+    quit_app()
 
 
 # --- admin relaunch (automatic for the real backend) ------------------------------------------------------
@@ -566,7 +733,13 @@ def main(
 
     from . import config
 
-    log_path = setup_logging(args.log_level, config.log_dir())
+    try:
+        log_folder: Path | None = config.log_dir()
+    except Exception as e:  # noqa: BLE001 - e.g. no profile folder at an early logon: log to stderr only
+        log_folder = None
+        if sys.stderr is not None:
+            print(f"msi-laptop-control-center: cannot determine the settings folder: {e}", file=sys.stderr)
+    log_path = setup_logging(args.log_level, log_folder)
     log.info("%s %s starting (pid %d, python %s)", APP_NAME, __version__, os.getpid(), sys.version.split()[0])
     if log_path is not None:
         log.debug("log file: %s", log_path)
@@ -585,8 +758,16 @@ def main(
     crash.install()
     atexit.register(closer)
     instance: Any = None
-    config.migrate_old_config()
-    store = config.SettingsStore()
+    try:
+        config.migrate_old_config()
+    except Exception:  # noqa: BLE001 - never stop the app over the one-time copy
+        log.exception("could not migrate the old settings folder")
+    store: Any
+    try:
+        store = config.SettingsStore()
+    except Exception:  # noqa: BLE001 - settings folder unusable: run with defaults, nothing is saved
+        log.exception("settings store unavailable; using defaults (changes will not be saved)")
+        store = _MemorySettingsStore()
     handles: UiHandles | None = None
     prev_sigint: Any = None
     try:
@@ -626,8 +807,17 @@ def main(
         # above without importing the UI modules that settings defaults pull in.
         settings = store.load()
         name = resolve_backend_name(args)
-        backend, choice = open_backend(name, settings, backend_factory or default_backend_factory,
-                                       ask_fallback or _ask_fallback_dialog)
+        fallback_notes: list[str] = []
+        ask = ask_fallback or _ask_fallback_dialog
+        if args.minimized and ask_fallback is None:
+            # Started at logon (autostart): never block the session with a modal question. Continue
+            # with limited telemetry and say so in a toast once the window exists.
+            def ask(error: str, access_denied: bool) -> str:
+                fallback_notes.append("The MSI hardware interface could not be opened, so the app runs with "
+                                      "limited telemetry (no fan speeds, EC temperatures or controls). "
+                                      f"Details: {error}")
+                return "readonly"
+        backend, choice = open_backend(name, settings, backend_factory or default_backend_factory, ask)
         if choice == "admin":
             # Release the single-instance lock first so the elevated copy becomes the primary.
             instance.release()
@@ -663,6 +853,14 @@ def main(
             handles.controller.autostart = Autostart()
         handles.controller.start()
         instance.activated.connect(handles.window.show_normal)
+        _connect_session_end(app, lambda _sm=None: end_session(handles, store, closer, app.quit))
+        for note in fallback_notes:
+            ctl0 = handles.controller
+            QTimer.singleShot(0, lambda n=note, c=ctl0: c.error.emit(n))
+        if store.curve_writes_reset:
+            from .config import CURVE_WRITES_RESET_NOTICE
+            ctl = handles.controller
+            QTimer.singleShot(0, lambda: ctl.error.emit(CURVE_WRITES_RESET_NOTICE))
 
         prev_sigint = signal.signal(signal.SIGINT, lambda *_: handles.window.quit() if handles else app.quit())
 

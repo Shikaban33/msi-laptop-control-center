@@ -16,6 +16,8 @@ import os
 import uuid
 from ctypes import wintypes
 
+from ..winpaths import load_system_dll
+
 log = logging.getLogger(__name__)
 
 _GUID_DEVCLASS_BATTERY = uuid.UUID("72631e54-78a4-11d0-bcf7-00aa00b7b32a")
@@ -71,7 +73,7 @@ class WinBatteryRate:
         if self._k32 is not None:
             return
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        sa = ctypes.WinDLL("setupapi", use_last_error=True)
+        sa = load_system_dll("setupapi.dll", use_last_error=True)
         k32.CreateFileW.restype = wintypes.HANDLE
         k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]

@@ -75,7 +75,7 @@ a = Analysis(
         "msi_laptop_control_center.ui.pages.settings", "msi_laptop_control_center.ui.widgets.presets_card",
         "msi_laptop_control_center.telemetry.winbattery", "msi_laptop_control_center.telemetry.winsys",
         "PySide6.QtSvg", "PySide6.QtNetwork",
-        "win32com.client", "pythoncom", "pywintypes",
+        "win32com.client", "pythoncom", "pywintypes", "win32api", "win32event", "winerror",
     ],
     hookspath=[],
     runtime_hooks=[],

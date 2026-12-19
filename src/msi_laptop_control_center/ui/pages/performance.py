@@ -116,7 +116,9 @@ class PowerPlanCard(Card):
                 b.deleteLater()
             self.buttons.clear()
             for plan in plans:
-                b = QPushButton(plan.name)
+                b = QPushButton(fmt.menu_text(plan.name))   # '&' is not a mnemonic here
+                if plan.full_name:   # elided long name: full one in the tooltip
+                    b.setToolTip(fmt.plain_tooltip(plan.full_name))
                 b.setObjectName("Segment")
                 b.setCheckable(True)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)

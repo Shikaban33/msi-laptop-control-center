@@ -1,4 +1,4 @@
-﻿"""System presets: the built-in Eco, Normal, High and Extreme, plus the user's own custom presets.
+"""System presets: the built-in Eco, Normal, High and Extreme, plus the user's own custom presets.
 
 A preset sets everything that decides how hot, loud and fast the laptop runs, in one go: the Windows
 power plan and power mode overlay, the processor settings of the active plan (turbo, P-/E-core max
@@ -73,7 +73,7 @@ def _pts(*pairs: tuple[int, int]) -> tuple[FanCurvePoint, ...]:
 
 
 def _curve_text(pts: tuple[FanCurvePoint, ...]) -> str:
-    return " ".join(f"{p.temp_c}Â°/{p.speed_pct}%" for p in pts)
+    return " ".join(f"{p.temp_c}°/{p.speed_pct}%" for p in pts)
 
 
 def curve_to_dict(curve: FanCurve) -> dict[str, list[list[int]]]:
@@ -113,7 +113,7 @@ def _guid(v: Any, what: str) -> str:
 
 
 def _pct_or_dash(v: int | None) -> str:
-    return "â€“" if v is None else f"{v}%"
+    return "–" if v is None else f"{v}%"
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +181,7 @@ class SystemPreset:
             f"Cooler Boost: {u if self.cooler_boost is None else ('on' if self.cooler_boost else 'off')}",
             *self._fans_text(),
             f"Turbo boost: {boost}",
-            f"P-core max: {pct(self.max_p)}  Â·  E-core max: {pct(self.max_e)}",
+            f"P-core max: {pct(self.max_p)}  ·  E-core max: {pct(self.max_e)}",
             "Energy preference: " + (u if self.epp is None else f"{self.epp} (0 = performance, 100 = efficiency)"),
             f"Core preference: long threads {sched(self.sched)}, short threads {sched(self.short_sched)}",
             f"Windows power plan: {plan}",
@@ -196,7 +196,7 @@ class SystemPreset:
             parts.append(f"P {_pct_or_dash(self.max_p)} / E {_pct_or_dash(self.max_e)}")
         if self.cooler_boost:
             parts.append("Cooler Boost")
-        return " Â· ".join(parts)
+        return " · ".join(parts)
 
     # ------------------------------------------------------------------ storage (custom presets)
     def to_dict(self) -> dict[str, Any]:
@@ -247,7 +247,8 @@ class SystemPreset:
 
 BUILTIN_PRESETS: tuple[SystemPreset, ...] = (
     SystemPreset(
-        "eco", "Eco", "Coolest and quietest. Turbo off, cores capped, E-cores first. Best on battery.",
+        # Shown as "Eco Plus" so it isn't confused with MSI's own Eco performance mode; the key stays "eco".
+        "eco", "Eco Plus", "Coolest and quietest. Turbo off, cores capped, E-cores first. Best on battery.",
         # MSI Balanced, not MSI Eco ("Super Battery"): Super Battery switches the GPU fan off whenever
         # the dGPU idles, whatever the curve says (seen on the real laptop: 50 % duty, 0 rpm). The
         # CPU limits of this preset (turbo off, P-cores 30 %, E-cores 50 %, EPP 80) already keep power low.
@@ -270,7 +271,7 @@ BUILTIN_PRESETS: tuple[SystemPreset, ...] = (
                  gpu=_pts((0, 40), (50, 56), (58, 71), (64, 81), (70, 88), (76, 100), (82, 100))),
         boost_mode=2, max_p=100, max_e=100, epp=30, sched=5, short_sched=5),
     SystemPreset(
-        "extreme", "Extreme", "Maximum performance. Cooler Boost on â€” loud.",
+        "extreme", "Extreme", "Maximum performance. Cooler Boost on — loud.",
         ShiftMode.PERFORMANCE, True,
         FanCurve(cpu=_pts((0, 50), (45, 60), (55, 72), (62, 82), (68, 92), (74, 100), (85, 100)),
                  gpu=_pts((0, 50), (45, 60), (55, 72), (62, 82), (68, 92), (74, 100), (85, 100))),
@@ -689,3 +690,8 @@ class PresetManager:
             apply_preset(self.c, target)
         except KeyError:
             log.warning("auto-switch preset %r no longer exists", target)
+        except Exception as e:  # noqa: BLE001 - runs in the snapshot slot: an error here must not close the app
+            log.exception("auto-switch preset %r failed", target)
+            error = getattr(self.c, "error", None)
+            if error is not None:
+                error.emit(f"Automatic preset: {e}")

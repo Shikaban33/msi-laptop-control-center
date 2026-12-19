@@ -88,7 +88,10 @@ class CpuSensor:
     def __init__(self, ps: ModuleType | None = None, freq_period_s: float = 5.0,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._ps = ps or _psutil()
-        self._ps.cpu_percent(interval=None, percpu=True)  # prime: first non-blocking call returns 0s
+        try:
+            self._ps.cpu_percent(interval=None, percpu=True)  # prime: first non-blocking call returns 0s
+        except Exception:  # noqa: BLE001 - a failing source must not prevent construction (read() is gated)
+            log.info("telemetry: CPU load not available yet", exc_info=True)
         self._freq = Tier(self._read_freq, freq_period_s, clock)
 
     def _read_freq(self) -> float | None:
@@ -175,18 +178,24 @@ class BatterySensor:
     `rate_reader` returns watts (+ charging / - discharging) or None; see `winbattery.py`.
     """
 
-    def __init__(self, ps: ModuleType | None = None, rate_reader: Callable[[], float | None] | None = None) -> None:
+    #: Without a battery, ask again only this often (a removed battery may be put back).
+    RECHECK_S = 30.0
+
+    def __init__(self, ps: ModuleType | None = None, rate_reader: Callable[[], float | None] | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._ps = ps or _psutil()
         self._rate_reader = rate_reader
-        self._has_battery = True
+        self._clock = clock
+        self._no_battery_at: float | None = None   # when sensors_battery() last reported no battery
 
     def read(self) -> BatteryStats:
-        if not self._has_battery:
+        if self._no_battery_at is not None and self._clock() - self._no_battery_at < self.RECHECK_S:
             return BatteryStats()
         b = self._ps.sensors_battery()
         if b is None:
-            self._has_battery = False  # desktop / no battery: stop asking
+            self._no_battery_at = self._clock()  # desktop / battery removed: ask again later
             return BatteryStats()
+        self._no_battery_at = None
         secs = b.secsleft
         time_left = int(secs) if isinstance(secs, (int, float)) and secs >= 0 else None  # psutil sentinels are <0
         rate = None
@@ -213,7 +222,10 @@ class TopProcessSensor:
                  clock: Callable[[], float] = time.monotonic,
                  source: Callable[[], ProcStats | None] | None = None) -> None:
         self._ps = ps or _psutil()
-        self._ncpu = self._ps.cpu_count() or 1
+        try:
+            self._ncpu = self._ps.cpu_count() or 1
+        except Exception:  # noqa: BLE001 - only scales the percentage
+            self._ncpu = os.cpu_count() or 1
         self._tier = Tier(source or self._read_psutil, period_s, clock)
 
     def _read_psutil(self) -> ProcStats | None:

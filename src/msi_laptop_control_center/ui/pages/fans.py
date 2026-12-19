@@ -94,6 +94,7 @@ class FansPage(Page):
         # --- apply bar ------------------------------------------------------------------------
         bar = QHBoxLayout()
         self.error_label = QLabel("")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)
         self.error_label.setObjectName("Error")
         self.error_label.setWordWrap(True)
         bar.addWidget(self.error_label, 1)

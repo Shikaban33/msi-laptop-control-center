@@ -74,6 +74,7 @@ class BatteryPage(Page):
         crow.addWidget(self.apply_btn)
         limit.body.addLayout(crow)
         self.limit_status = QLabel("")
+        self.limit_status.setTextFormat(Qt.TextFormat.PlainText)
         self.limit_status.setObjectName("Muted")
         limit.body.addWidget(self.limit_status)
         self.slider.valueChanged.connect(self._slider_moved)

@@ -47,3 +47,9 @@ ec-dump*.txt
 .DS_Store
 *.swp
 *~
+
+# Local tooling: generated PyInstaller specs at the repo root (packaging/*.spec is tracked), profiles,
+# Claude Code workspace (nothing under .claude/ is tracked)
+/*.spec
+*.prof
+.claude/

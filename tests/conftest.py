@@ -33,4 +33,9 @@ def config_dir(tmp_path, monkeypatch):
     """Isolated settings/log directory for this test."""
     d = tmp_path / "cfg"
     monkeypatch.setenv("MSILCC_CONFIG_DIR", str(d))
+    # Even from an elevated terminal: honour MSILCC_CONFIG_DIR and never read/write the real
+    # HKLM settings-integrity record (tests that need it inject a fake store).
+    from msi_laptop_control_center import config
+    monkeypatch.setattr(config, "_process_elevated", lambda: False)
+    monkeypatch.setattr(config, "default_hash_store", lambda: None)
     return d

@@ -33,6 +33,8 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from concurrent.futures import wait as _wait_futures
+from dataclasses import replace
 from typing import Any, Protocol, TypeVar
 
 from . import safety
@@ -285,6 +287,7 @@ class MsiWmiBackend(Backend):
         call_timeout_s: float = 5.0,
         register_atexit: bool = True,
         experimental_curve_writes: bool = False,
+        stuck_wait_s: float = 10.0,
     ) -> None:
         """
         allow_writes: enable setters (only effective if the EC firmware matches a known map).
@@ -293,6 +296,8 @@ class MsiWmiBackend(Backend):
             fan speeds/thresholds to unknown EC registers.
         transport_factory: builds the EC transport on the worker thread; defaults to real WMI.
             Tests inject a fake here. COM is initialised on the worker only for the default.
+        stuck_wait_s: how long the firmware-control restore (close / writes switched off) waits for
+            an earlier timed-out WMI call to finish before giving up.
         """
         self._allow_writes = allow_writes
         self._experimental_curves = experimental_curve_writes
@@ -300,6 +305,9 @@ class MsiWmiBackend(Backend):
         self._write_addrs: frozenset[int] = frozenset()
         self._curve_backup: dict[int, int] | None = None  # curve registers before our first write
         self._stuck: Future[Any] | None = None          # a call that timed out and may still run
+        self._stuck_wait = stuck_wait_s
+        self._fw_mismatch = False                       # sticky: EC firmware changed on a reconnect
+        self._shift_fan_raw: int | None = None          # fan-mode value last set by a shift-mode recipe
         self._factory = transport_factory or default_transport_factory
         self._com_init = transport_factory is None
         self._timeout = call_timeout_s
@@ -340,6 +348,8 @@ class MsiWmiBackend(Backend):
                 fw = t.firmware()
                 if fw != self._fw:
                     log.error("EC firmware changed from %s to %s: writes disabled", self._fw, fw)
+                    self._fw_mismatch = True   # sticky: _apply_write_policy must not re-enable writes
+                    self._write_addrs = frozenset()
                     self._caps = _replace_can_write(self._caps, False)
             self._transport = _WriteGuard(t, self._writable_addrs)
         return self._transport
@@ -406,6 +416,7 @@ class MsiWmiBackend(Backend):
                 self._worker = None
                 raise
             self._fw = fw
+            self._fw_mismatch = False   # a fresh open re-detects the map from the current firmware
             m = find_map(fw)
             self._known = m is not None
             self._map = m or GENERIC_READ_ONLY
@@ -419,7 +430,7 @@ class MsiWmiBackend(Backend):
     def _apply_write_policy(self) -> None:
         """(Re)compute capabilities and the writable address set from allow_writes + the EC map."""
         fw = self._fw
-        can_write = self._allow_writes and self._known
+        can_write = self._allow_writes and self._known and not self._fw_mismatch
         label = f"{self._map.name} [{fw or 'unknown EC'}]"
         curve_unverified = any(u in ("all", "cpu.curve", "gpu.curve") for u in self._map.unverified)
         # Whether curves are offered does not depend on allow_writes (so the editor does not appear
@@ -485,6 +496,17 @@ class MsiWmiBackend(Backend):
         m = self._map
         if not (self._fan_touched or self._boost_touched or self._curve_backup):
             return
+        stuck = self._stuck
+        if stuck is not None and not stuck.done():
+            # An earlier call timed out but may still finish: give it a moment rather than skipping
+            # the restore (which would leave e.g. ADVANCED fans / Cooler Boost on after exit).
+            log.warning("restore: waiting up to %.1f s for a timed-out WMI call to finish", self._stuck_wait)
+            _wait_futures([stuck], timeout=self._stuck_wait)
+            if not stuck.done():
+                log.error("Could not restore firmware fan control: a previous WMI call is still running "
+                          "after %.1f s", self._stuck_wait)
+                return
+        shift_fan = self._shift_fan_raw
 
         def restore(t: EcTransport) -> None:
             # Each step is independent: a failure in one must not skip the others.
@@ -492,7 +514,11 @@ class MsiWmiBackend(Backend):
             if self._fan_touched and m.fan_mode_addr is not None and FanMode.AUTO in m.fan_mode_values:
                 auto = m.fan_mode_values[FanMode.AUTO]
                 try:
-                    if t.read_byte(m.fan_mode_addr) != auto:
+                    cur = t.read_byte(m.fan_mode_addr)
+                    # Leave a fan mode that the user's last performance-mode recipe set (e.g. Silent
+                    # = 0xC1 + silent fans): it is firmware-managed, and reverting it would silently
+                    # turn Silent into Balanced. Anything else (ADVANCED, ...) goes back to AUTO.
+                    if cur != auto and cur != shift_fan:
                         _write_verified(t, m.fan_mode_addr, auto)
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"fan mode: {e}")
@@ -510,6 +536,7 @@ class MsiWmiBackend(Backend):
             self._run("restore on close", restore, timeout=max(self._timeout, 10.0))
             self._fan_touched = self._boost_touched = False
             self._curve_backup = None
+            self._shift_fan_raw = None
             log.info("Restored firmware AUTO fan control")
         except BackendError as e:
             log.error("Could not restore firmware fan control: %s", e)
@@ -577,20 +604,40 @@ class MsiWmiBackend(Backend):
         recipe = m.shift_recipes[mode]
         assert m.shift_mode_addr is not None
 
-        def job(t: EcTransport) -> None:
-            if m.super_battery_addr is not None and m.super_battery_mask:
-                raw = t.read_byte(m.super_battery_addr)
-                new = raw | m.super_battery_mask if recipe.super_battery else raw & ~m.super_battery_mask
-                if new != raw:
-                    _write_verified(t, m.super_battery_addr, new)
-            _write_verified(t, m.shift_mode_addr, recipe.shift_value)
-            if m.fan_mode_addr is not None:
-                silent = m.fan_mode_values.get(FanMode.SILENT)
-                if recipe.fan_mode is not None:
-                    _write_verified(t, m.fan_mode_addr, m.fan_mode_values[recipe.fan_mode])
-                elif silent is not None and t.read_byte(m.fan_mode_addr) == silent:
-                    _write_verified(t, m.fan_mode_addr, m.fan_mode_values[FanMode.AUTO])
+        sb_addr = m.super_battery_addr if m.super_battery_mask else None
+        sb_mask = m.super_battery_mask
 
+        def job(t: EcTransport) -> None:
+            # Transaction like set_fan_curve: snapshot what we may touch, roll back on any failure,
+            # so e.g. Super Battery (GPU fan off while the dGPU idles) never stays on outside Eco.
+            before = {a: t.read_byte(a) for a in (sb_addr, m.shift_mode_addr, m.fan_mode_addr) if a is not None}
+            shift_fan: int | None = None
+            try:
+                if sb_addr is not None:
+                    raw = before[sb_addr]
+                    new = raw | sb_mask if recipe.super_battery else raw & ~sb_mask
+                    if new != raw:
+                        _write_verified(t, sb_addr, new)
+                _write_verified(t, m.shift_mode_addr, recipe.shift_value)
+                if m.fan_mode_addr is not None:
+                    silent = m.fan_mode_values.get(FanMode.SILENT)
+                    if recipe.fan_mode is not None:
+                        shift_fan = m.fan_mode_values[recipe.fan_mode]
+                        _write_verified(t, m.fan_mode_addr, shift_fan)
+                    elif silent is not None and t.read_byte(m.fan_mode_addr) == silent:
+                        _write_verified(t, m.fan_mode_addr, m.fan_mode_values[FanMode.AUTO])
+            except Exception as e:
+                failed = _rollback_shift(t, before, sb_addr, sb_mask)
+                if failed:
+                    log.error("set_shift_mode: rollback incomplete: %s", "; ".join(failed))
+                    raise BackendError(f"set_shift_mode failed ({e}) and rollback was incomplete: "
+                                       f"{'; '.join(failed)}") from e
+                raise
+            advanced = m.fan_mode_values.get(FanMode.ADVANCED)
+            self._shift_fan_raw = shift_fan if shift_fan != advanced else None
+
+        if m.fan_mode_addr is not None:
+            self._fan_touched = True   # this writes the fan-mode register: close() must check it
         self._run(f"set_shift_mode({mode.value})", job)
 
     @safety.guarded_write(safety.validate_fan_mode)
@@ -598,8 +645,26 @@ class MsiWmiBackend(Backend):
         m = self._map
         assert m.fan_mode_addr is not None
         value = m.fan_mode_values[mode]
+        check_curve = mode is FanMode.ADVANCED and m.cpu.curve is not None and m.gpu.curve is not None
+        caps = replace(self._caps, curve_points=m.curve_points, max_fan_pct=m.max_fan_pct)
+
+        def job(t: EcTransport) -> str | None:
+            # ADVANCED makes the EC follow whatever curve is in its registers right now (written by
+            # us, by MSI Center or left by an earlier session), so check that curve first. Read and
+            # write run in one worker job: nothing can change the curve in between.
+            if check_curve:
+                err = _check_ec_curve(caps, _read_curve(t, m))
+                if err is not None:
+                    return err
+            _write_verified(t, m.fan_mode_addr, value)
+            self._shift_fan_raw = None   # an explicit fan mode overrides the shift-mode recipe's
+            return None
+
         self._fan_touched = True
-        self._run(f"set_fan_mode({mode.value})", lambda t: _write_verified(t, m.fan_mode_addr, value))
+        err = self._run(f"set_fan_mode({mode.value})", job)
+        if err is not None:
+            raise safety.SafetyError(f"set_fan_mode(advanced) refused: the fan curve currently in the EC "
+                                     f"is unsafe ({err}); write a valid curve first")
 
     @safety.guarded_write(safety.validate_curve)
     def set_fan_curve(self, curve: FanCurve) -> None:
@@ -659,8 +724,58 @@ class MsiWmiBackend(Backend):
 
 # ---------------------------------------------------------------------- register helpers
 def _replace_can_write(caps: Capabilities, can_write: bool) -> Capabilities:
-    from dataclasses import replace
     return replace(caps, can_write=can_write)
+
+
+def _rollback_shift(t: EcTransport, before: dict[int, int], sb_addr: int | None, sb_mask: int) -> list[str]:
+    """Put back the registers set_shift_mode touched; only the mask bits of the super-battery register."""
+    errors: list[str] = []
+    if sb_addr is not None:
+        try:
+            raw = t.read_byte(sb_addr)
+            want = (raw & ~sb_mask & 0xFF) | (before[sb_addr] & sb_mask)
+            if want != raw:
+                _write_verified(t, sb_addr, want, mask=sb_mask)
+        except Exception as e:  # noqa: BLE001 - keep going, restore as much as possible
+            errors.append(f"0x{sb_addr:02X}: {e}")
+    errors += _restore_bytes(t, {a: v for a, v in before.items() if a != sb_addr})
+    return errors
+
+
+def _normalise_ec_points(points: tuple[FanCurvePoint, ...], max_pct: int) -> tuple[FanCurvePoint, ...]:
+    """Interpret raw EC curve speeds like ec_map does for the factory table.
+
+    Speeds above `max_pct` mean "full speed" (the factory table stores 113 / 150). A point right after
+    such a full-speed point that reads lower (factory: 85 % at the last point) is treated as full speed
+    too -- but only if it is itself at least the high-temperature floor, so a genuinely low speed at
+    a high temperature is still refused by the validator.
+    """
+    floor = min(safety.HIGH_TEMP_MIN_PCT, max_pct)
+    out: list[FanCurvePoint] = []
+    prev_full = False
+    for p in points:
+        s = p.speed_pct
+        if s > max_pct:
+            s, prev_full = max_pct, True
+        elif prev_full and floor <= s < max_pct:
+            s = max_pct
+        else:
+            prev_full = False
+        out.append(FanCurvePoint(p.temp_c, s))
+    return tuple(out)
+
+
+def _check_ec_curve(caps: Capabilities, curve: FanCurve | None) -> str | None:
+    """Validate the curve read from the EC before ADVANCED is enabled. Returns an error or None."""
+    if curve is None:
+        return "no fan curve registers"
+    norm = FanCurve(cpu=_normalise_ec_points(curve.cpu, caps.max_fan_pct),
+                    gpu=_normalise_ec_points(curve.gpu, caps.max_fan_pct))
+    try:
+        safety.validate_curve(caps, norm)
+    except BackendError as e:
+        return str(e)
+    return None
 
 
 def _write_verified(t: EcTransport, addr: int, value: int, mask: int = 0xFF) -> None:

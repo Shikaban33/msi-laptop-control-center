@@ -17,10 +17,10 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QThreadPool, Signal, Slot
 
-from ..cputune import CpuTopology, CpuTuningError, ProcessorTuning, sanitize_backup
+from ..cputune import CpuTopology, ProcessorTuning, sanitize_backup
 from ..hw import ec_map, safety
 from ..hw.base import Backend, BackendError, Capabilities, FanCurve, FanCurvePoint, FanMode, HwState, ShiftMode
-from ..powerplan import PowerPlan, PowerPlanError, PowerPlans
+from ..powerplan import PowerPlan, PowerPlans
 from ..presets import drop_legacy_profiles, is_valid_key, sanitize_custom_presets
 from ..telemetry import Collector, GpuPolicy, History, Snapshot
 from ..telemetry.poller import HIDDEN_INTERVAL_MS, TelemetryPoller
@@ -524,7 +524,7 @@ class Controller(QObject):
             return
         try:
             plans, active = self._power_plans.list(), self._power_plans.active()
-        except (PowerPlanError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             log.warning("reading power plans failed: %s", e)
             return
         if (plans, active) != (self._plans, self._active_plan):
@@ -538,7 +538,7 @@ class Controller(QObject):
             return
         try:
             self._power_plans.set_active(guid)
-        except (PowerPlanError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             self.error.emit(f"Power plan: {e}")
         self._plans = ()   # force a re-emit so the selection snaps to the real state
         self.refresh_power_plans()
@@ -560,7 +560,7 @@ class Controller(QObject):
             return
         try:
             overlay = self._power_plans.overlay()   # type: ignore[union-attr]
-        except (PowerPlanError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             log.warning("reading power mode failed: %s", e)
             return
         if force or overlay != self._power_overlay:
@@ -573,7 +573,7 @@ class Controller(QObject):
             return
         try:
             self._power_plans.set_overlay(guid)   # type: ignore[union-attr]
-        except (PowerPlanError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             self.error.emit(f"Power mode: {e}")
         self.refresh_power_overlay(force=True)   # re-emit so the selection snaps to the real state
 
@@ -583,7 +583,7 @@ class Controller(QObject):
             return
         try:
             self._power_plans.open_settings()
-        except (PowerPlanError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             self.error.emit(str(e))
 
     # ------------------------------------------------------------------ processor tuning (cputune)
@@ -630,7 +630,7 @@ class Controller(QObject):
         try:
             scheme = self._cpu_tuning.active_scheme()
             values = self._cpu_tuning.read(scheme)
-        except (CpuTuningError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             log.warning("reading processor settings failed: %s", e)
             return
         if values != self._cpu_values or scheme != self._cpu_scheme:
@@ -653,14 +653,14 @@ class Controller(QObject):
                 saved = {k: [ac, dc] for k, (ac, dc) in current.items()}
                 self._set_cpu_backup_entry(scheme, saved)
             self._cpu_tuning.write(changes, scheme)
-        except (CpuTuningError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             ok = False
             self.error.emit(f"Processor tuning: {e}")
         if not ok and scheme is not None and saved is not None:
             # Nothing was changed: drop the new backup again so "Restore original" stays meaningful.
             try:
                 now = self._cpu_tuning.read(scheme)
-            except (CpuTuningError, OSError):
+            except Exception:  # noqa: BLE001
                 now = None
             if now is not None and all(now.get(k) == tuple(v) for k, v in saved.items()):
                 self._set_cpu_backup_entry(scheme, None)
@@ -682,7 +682,7 @@ class Controller(QObject):
                 self._cpu_tuning.write({k: (v[0], v[1]) for k, v in backup.items()}, scheme)
                 self._set_cpu_backup_entry(scheme, None)
                 ok = True
-        except (CpuTuningError, OSError) as e:
+        except Exception as e:  # noqa: BLE001 - any provider failure (e.g. a vanished export) degrades
             self.error.emit(f"Processor tuning: {e}")
             ok = False
         self._cpu_values = None

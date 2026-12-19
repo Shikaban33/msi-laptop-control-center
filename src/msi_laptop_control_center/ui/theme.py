@@ -21,9 +21,9 @@ MUTED = "#8b93a1"
 FAINT = "#5c6370"
 
 # --- accent & series -------------------------------------------------------------------------
-ACCENT = "#e5202e"          # MSI red
-ACCENT_HOVER = "#ff3442"
-ACCENT_SOFT = "#3a1418"
+ACCENT = "#7c3aed"          # royal violet (the Airflow logo)
+ACCENT_HOVER = "#8b5cf6"
+ACCENT_SOFT = "#2a1d4a"
 CPU = "#ff4d5a"
 GPU = "#2f9ee8"
 
@@ -125,7 +125,7 @@ QFrame#Banner QLabel {{ color: #f8d58e; }}
 /* --- toast ------------------------------------------------------------------------- */
 QFrame#Toast {{
     background: #2a1517;
-    border: 1px solid {ACCENT};
+    border: 1px solid {CRITICAL};
     border-radius: 10px;
 }}
 QFrame#Toast[kind="info"] {{ background: #14241b; border-color: {GOOD}; }}

@@ -67,6 +67,8 @@ class _Slider(QWidget):
         return self.slider.value()
 
     def set_value(self, v: int | None) -> None:
+        if v is not None and not -(2**31) <= v < 2**31:
+            v = None    # garbage that does not even fit a Qt int: leave the slider alone
         if v is not None:
             # Show the real value even outside the usual range (e.g. a max state below MAX_STATE_MIN set
             # elsewhere): clamping it would show a change nobody made, and Apply would write it.
@@ -147,6 +149,7 @@ class ProcessorTuningCard(Card):
 
         buttons = QHBoxLayout()
         self.status = QLabel()
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setObjectName("Muted")
         self.status.setWordWrap(True)
         buttons.addWidget(self.status, 1)
