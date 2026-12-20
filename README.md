@@ -5,6 +5,17 @@ Python 3.12 + PySide6. It shows live telemetry (CPU/GPU temperatures, fan speeds
 and controls performance modes, fans, Cooler Boost, the battery charge limit and the Windows power plan
 through MSI's own firmware (WMI/EC) interface and the Windows power API.
 
+> **Have a different MSI laptop?** This repo includes an AI agent skill,
+> [skills/msi-laptop-control-center/SKILL.md](skills/msi-laptop-control-center/SKILL.md), that walks
+> Claude Code (or a similar coding agent) through building this same app for your own model: finding your EC
+> registers safely, reading the factory fan curves, wiring up the Windows power APIs and testing everything with
+> fakes before touching real hardware. Copy the `skills/msi-laptop-control-center` folder into your project's
+> `.claude/skills/` (or `~/.claude/skills/`) and ask the agent to build a control center for your laptop.
+> Details are in its [references](skills/msi-laptop-control-center/references/).
+>
+> ⚠️ EC register layouts differ between MSI models and firmware versions. Never copy this app's register values
+> to another laptop without checking them first. The skill explains how to check them.
+
 ## Features
 
 - **Dashboard**: CPU/GPU temperature and fan gauges, 2-minute graphs (plotted by timestamp), CPU/GPU load,
