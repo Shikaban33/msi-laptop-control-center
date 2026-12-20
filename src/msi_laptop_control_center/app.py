@@ -221,9 +221,20 @@ def default_backend_factory(name: str, allow_writes: bool, experimental_curve_wr
     return create_backend(name, allow_writes=allow_writes, experimental_curve_writes=experimental_curve_writes)
 
 
+#: At logon (``--minimized``) Windows' WMI service may not be ready yet: keep retrying this long.
+LOGON_RETRY_S = 90.0
+LOGON_RETRY_PAUSE_S = 3.0
+
+
 def open_backend(name: str, settings: dict[str, Any], factory: BackendFactory,
-                 ask_fallback: AskFallback) -> tuple[Backend | None, str]:
+                 ask_fallback: AskFallback, *, retry_for_s: float = 0.0,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep) -> tuple[Backend | None, str]:
     """Create and open the backend. On failure ask the user what to do.
+
+    ``retry_for_s`` > 0 (used at logon) retries a failed open until that many seconds have passed,
+    pausing between attempts, before asking: right after sign-in the WMI service often answers late.
+    Access denied is never retried (waiting cannot fix it).
 
     Returns ``(backend, choice)``: choice is "ok" when the requested backend opened, otherwise the
     user's answer: "readonly" (NullBackend, telemetry only), "mock" (demo), "admin" (caller relaunches
@@ -232,21 +243,33 @@ def open_backend(name: str, settings: dict[str, Any], factory: BackendFactory,
     from .hw.base import is_access_denied
 
     allow, curves = bool(settings["hw_writes_enabled"]), bool(settings["experimental_curve_writes"])
-    backend: Backend | None = None
-    try:
-        backend = factory(name, allow, curves)
-        backend.open()
-        return backend, "ok"
-    except Exception as e:  # noqa: BLE001 - BackendError, COM/access errors, missing pywin32...
-        denied = is_access_denied(e)
-        log.error("could not open the %r backend%s: %s", name, " (access denied: needs administrator)"
-                  if denied else "", e, exc_info=not (_is_backend_error(e) or denied))
-        if backend is not None:
-            try:
-                backend.close()
-            except Exception:  # noqa: BLE001
-                log.exception("close after failed open")
-        error = str(e) or type(e).__name__
+    deadline = clock() + max(0.0, retry_for_s)
+    attempt = 0
+    while True:
+        attempt += 1
+        backend: Backend | None = None
+        try:
+            backend = factory(name, allow, curves)
+            backend.open()
+            if attempt > 1:
+                log.info("the %r backend opened on attempt %d", name, attempt)
+            return backend, "ok"
+        except Exception as e:  # noqa: BLE001 - BackendError, COM/access errors, missing pywin32...
+            denied = is_access_denied(e)
+            if backend is not None:
+                try:
+                    backend.close()
+                except Exception:  # noqa: BLE001
+                    log.exception("close after failed open")
+            error = str(e) or type(e).__name__
+            if not denied and clock() + LOGON_RETRY_PAUSE_S < deadline:
+                log.warning("could not open the %r backend yet (attempt %d): %s; retrying for up to %.0f s",
+                            name, attempt, error, deadline - clock())
+                sleep(LOGON_RETRY_PAUSE_S)
+                continue
+            log.error("could not open the %r backend%s: %s", name, " (access denied: needs administrator)"
+                      if denied else "", e, exc_info=not (_is_backend_error(e) or denied))
+            break
     choice = ask_fallback(error, denied)
     log.info("backend fallback chosen: %s", choice)
     if choice == "admin" and not denied:
@@ -817,7 +840,10 @@ def main(
                                       "limited telemetry (no fan speeds, EC temperatures or controls). "
                                       f"Details: {error}")
                 return "readonly"
-        backend, choice = open_backend(name, settings, backend_factory or default_backend_factory, ask)
+        # At logon the WMI service can answer late: keep trying for up to 90 s before falling back.
+        retry_s = LOGON_RETRY_S if args.minimized and backend_factory is None else 0.0
+        backend, choice = open_backend(name, settings, backend_factory or default_backend_factory, ask,
+                                       retry_for_s=retry_s)
         if choice == "admin":
             # Release the single-instance lock first so the elevated copy becomes the primary.
             instance.release()

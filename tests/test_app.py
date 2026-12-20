@@ -737,3 +737,66 @@ def test_remembered_shift_mode_restored_at_startup(config_dir):
         QTimer.singleShot(100, lambda: seen.setdefault("mode", h.controller.state.shift_mode))
     assert run(["--mock"], on_ready=ready) == 0
     assert seen["mode"] is ShiftMode.PERFORMANCE
+
+
+# --- logon retry: WMI often answers late right after sign-in -----------------------------------
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += s
+
+
+def _flaky_factory(fail_times: int, exc: Exception, clock: _Clock):
+    calls = []
+
+    def factory(name, allow, curves):
+        calls.append(name)
+        if len(calls) <= fail_times:
+            clock.t += 5.0          # a WMI open that times out costs ~5 s
+            raise exc
+        return MockBackend()
+    return factory, calls
+
+
+_SETTINGS = {"hw_writes_enabled": False, "experimental_curve_writes": False}
+
+
+def test_logon_retry_opens_once_wmi_is_ready():
+    clock = _Clock()
+    factory, calls = _flaky_factory(3, BackendError("open: WMI call timed out after 5.0 s"), clock)
+    asked = []
+    backend, choice = appmod.open_backend("auto", _SETTINGS, factory, lambda e, d: asked.append(e) or "quit",
+                                          retry_for_s=90, clock=clock, sleep=clock.sleep)
+    assert choice == "ok" and isinstance(backend, MockBackend) and len(calls) == 4 and not asked
+    backend.close()
+
+
+def test_logon_retry_gives_up_after_the_limit():
+    clock = _Clock()
+    factory, calls = _flaky_factory(10_000, BackendError("open: WMI call timed out after 5.0 s"), clock)
+    backend, choice = appmod.open_backend("auto", _SETTINGS, factory, lambda e, d: "readonly",
+                                          retry_for_s=90, clock=clock, sleep=clock.sleep)
+    assert choice == "readonly" and isinstance(backend, NullBackend)
+    assert clock.t <= 90 + 5 and 8 <= len(calls) <= 12   # ~8 s per attempt
+    backend.close()
+
+
+def test_access_denied_is_never_retried():
+    clock = _Clock()
+    factory, calls = _flaky_factory(10_000, BackendAccessDenied("access denied"), clock)
+    appmod.open_backend("auto", _SETTINGS, factory, lambda e, d: "quit",
+                        retry_for_s=90, clock=clock, sleep=clock.sleep)
+    assert len(calls) == 1
+
+
+def test_no_retry_by_default():
+    clock = _Clock()
+    factory, calls = _flaky_factory(10_000, BackendError("boom"), clock)
+    appmod.open_backend("auto", _SETTINGS, factory, lambda e, d: "quit", clock=clock, sleep=clock.sleep)
+    assert len(calls) == 1
