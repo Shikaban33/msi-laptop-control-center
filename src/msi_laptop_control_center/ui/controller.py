@@ -543,6 +543,24 @@ class Controller(QObject):
         self._plans = ()   # force a re-emit so the selection snaps to the real state
         self.refresh_power_plans()
 
+    @property
+    def can_create_power_plans(self) -> bool:
+        return self._power_plans is not None and self._power_plans.can_create_plans
+
+    def create_high_performance_plan(self) -> str | None:
+        """Add Windows' High performance plan; its GUID, or None on failure (logged, not toasted: the
+        caller falls back to another plan)."""
+        if not self.can_create_power_plans or self._shut_down:
+            return None
+        try:
+            guid = self._power_plans.create_high_performance()   # type: ignore[union-attr]
+        except Exception as e:  # noqa: BLE001 - any provider failure degrades to the fallback
+            log.warning("creating the High performance plan failed: %s", e)
+            return None
+        self._plans = ()   # force a re-emit so the plan lists show the new plan
+        self.refresh_power_plans()
+        return guid
+
     # Windows 11 "Power mode" overlay (Best power efficiency / Balanced / Best performance). Applies to
     # the current power source only (AC or battery), like the Settings page. Not gated either.
     @property

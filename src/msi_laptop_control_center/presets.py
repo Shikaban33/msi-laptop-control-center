@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +48,9 @@ OVERLAY_NAMES = {OVERLAY_BEST_EFFICIENCY: "Best power efficiency", OVERLAY_BALAN
                  OVERLAY_BEST_PERFORMANCE: "Best performance"}
 PLAN_NAMES = {powerplan.BALANCED: "Balanced", powerplan.HIGH_PERFORMANCE: "High performance",
               powerplan.POWER_SAVER: "Power saver"}
+#: When the built-in High performance plan is not installed (OEM images often remove it), a plan with
+#: one of these names (case-insensitive, first match in this order) stands in for it.
+PERFORMANCE_PLAN_NAMES = ("high performance", "ultimate performance", "performance")
 
 BOOST_NAMES = {0: "Off", 1: "On", 2: "Aggressive", 3: "Efficient", 4: "Efficient aggressive",
                5: "Aggressive at guaranteed", 6: "Efficient aggressive at guaranteed"}
@@ -271,12 +274,12 @@ BUILTIN_PRESETS: tuple[SystemPreset, ...] = (
                  gpu=_pts((0, 40), (50, 56), (58, 71), (64, 81), (70, 88), (76, 100), (82, 100))),
         boost_mode=2, max_p=100, max_e=100, epp=30, sched=5, short_sched=5),
     SystemPreset(
-        "extreme", "Extreme", "Maximum performance. Cooler Boost on — loud.",
-        ShiftMode.PERFORMANCE, True,
-        FanCurve(cpu=_pts((0, 50), (45, 60), (55, 72), (62, 82), (68, 92), (74, 100), (85, 100)),
-                 gpu=_pts((0, 50), (45, 60), (55, 72), (62, 82), (68, 92), (74, 100), (85, 100))),
-        boost_mode=2, max_p=100, max_e=100, epp=10, sched=5, short_sched=2,
-        overlay=OVERLAY_BEST_PERFORMANCE),
+        "extreme", "Extreme", "Maximum performance. Fans up to 115 % — loud.",
+        ShiftMode.PERFORMANCE, False,
+        FanCurve(cpu=_pts((0, 50), (45, 60), (55, 75), (65, 90), (74, 100), (84, 110), (88, 115)),
+                 gpu=_pts((0, 50), (45, 60), (55, 75), (65, 90), (74, 100), (84, 110), (88, 115))),
+        boost_mode=2, max_p=100, max_e=100, epp=0, sched=2, short_sched=2,
+        power_plan=powerplan.HIGH_PERFORMANCE, overlay=OVERLAY_BEST_PERFORMANCE),
 )
 PRESETS_BY_KEY: dict[str, SystemPreset] = {p.key: p for p in BUILTIN_PRESETS}
 #: Names a custom preset may not use (case-insensitive): the built-in names and keys.
@@ -502,6 +505,20 @@ class PresetResult:
         return text
 
 
+def _resolve_plan(guid: str, plans: Sequence[powerplan.PowerPlan],
+                  names: Sequence[str] = PERFORMANCE_PLAN_NAMES) -> str | None:
+    """GUID of the installed plan to use for `guid`: itself when installed; for High performance a plan
+    with one of `names` (first match in that order) when it is not; otherwise None."""
+    if any(p.guid == guid for p in plans):
+        return guid
+    if guid == powerplan.HIGH_PERFORMANCE:
+        by_name = {p.tooltip.strip().casefold(): p.guid for p in plans}
+        for name in names:
+            if name in by_name:
+                return by_name[name]
+    return None
+
+
 def apply_preset(controller: Controller, preset: SystemPreset | str, *, notify: bool = True) -> PresetResult:
     """Apply `preset` (or its key: built-in or "custom:<name>") through `controller` and remember it as
     the last applied preset.
@@ -531,11 +548,21 @@ def apply_preset(controller: Controller, preset: SystemPreset | str, *, notify: 
     elif c.has_power_plans:
         if not c.power_plans:
             c.refresh_power_plans()
-        if any(p.guid == preset.power_plan for p in c.power_plans):
-            if c.active_power_plan != preset.power_plan:
-                c.set_power_plan(preset.power_plan)
-            if c.active_power_plan == preset.power_plan:
-                applied.append("power plan")
+        # Before creating: the plan itself, or a High performance copy made earlier under a new GUID.
+        target = _resolve_plan(preset.power_plan, c.power_plans, PERFORMANCE_PLAN_NAMES[:2])
+        created = False
+        if (target is None and preset.power_plan == powerplan.HIGH_PERFORMANCE
+                and getattr(c, "can_create_power_plans", False)):
+            # Hidden on many laptops (Modern Standby): add it from the Windows template. A copy that
+            # got a new GUID keeps the name "High performance" and is found by name.
+            created = c.create_high_performance_plan() is not None
+        if target is None:
+            target = _resolve_plan(preset.power_plan, c.power_plans)
+        if target is not None:
+            if c.active_power_plan != target:
+                c.set_power_plan(target)
+            if c.active_power_plan == target:
+                applied.append("power plan (High performance plan created)" if created else "power plan")
             else:
                 skipped.append("power plan (could not be switched)")
         else:

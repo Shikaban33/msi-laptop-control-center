@@ -94,6 +94,13 @@ class PowerPlans(ABC):
 
     #: True when the Windows 11 power mode overlay can be read and set.
     supports_overlay: bool = False
+    #: True when `create_high_performance()` can (try to) add the High performance plan.
+    can_create_plans: bool = False
+
+    def create_high_performance(self) -> str:
+        """Add Windows' built-in High performance plan (hidden on many laptops) to the plan list and
+        return its GUID; raises PowerPlanError on failure or when unsupported."""
+        raise PowerPlanError("creating power plans is not supported")
 
     def open_settings(self) -> None:
         raise PowerPlanError("opening Power Options is not available")
@@ -118,7 +125,10 @@ def _check_overlay(guid: str) -> str:
 class MockPowerPlans(PowerPlans):
     name = "mock"
 
-    def __init__(self, plans: tuple[PowerPlan, ...] | None = None, active: str | None = None) -> None:
+    def __init__(self, plans: tuple[PowerPlan, ...] | None = None, active: str | None = None,
+                 can_create: bool = True) -> None:
+        self.can_create_plans = can_create
+        self.create_calls = 0
         self._plans = plans or (
             PowerPlan(BALANCED, "Balanced"),
             PowerPlan(HIGH_PERFORMANCE, "High performance"),
@@ -143,6 +153,14 @@ class MockPowerPlans(PowerPlans):
             raise PowerPlanError(f"unknown power plan {guid}")
         self.set_calls.append(guid)
         self._active = guid
+
+    def create_high_performance(self) -> str:
+        if not self.can_create_plans:
+            raise PowerPlanError("creating power plans is not supported")
+        self.create_calls += 1
+        if HIGH_PERFORMANCE not in {p.guid for p in self._plans}:
+            self._plans = (*self._plans, PowerPlan(HIGH_PERFORMANCE, "High performance"))
+        return HIGH_PERFORMANCE
 
     def overlay(self) -> str | None:
         return self._overlay
@@ -187,6 +205,7 @@ def _guid_type() -> Any:
 class WindowsPowerPlans(PowerPlans):
     name = "windows"
     can_open_settings = True
+    can_create_plans = True
 
     def __init__(self, powrprof: Any = None, kernel32: Any = None) -> None:
         """`powrprof` / `kernel32` can be injected (tests); by default they are loaded lazily."""
@@ -301,6 +320,31 @@ class WindowsPowerPlans(PowerPlans):
         if rc != ERROR_SUCCESS:
             raise PowerPlanError(f"PowerSetActiveScheme failed (error {rc})")
         log.info("Windows power plan set to %s", guid)
+
+    def create_high_performance(self) -> str:
+        """``PowerDuplicateScheme`` from the built-in High performance template (like ``powercfg
+        -duplicatescheme``), first under its standard GUID; if Windows refuses that, under a new GUID
+        (the copy keeps the name "High performance", so presets find it by name afterwards)."""
+        ct = self._ct
+        src = self._to_guid(HIGH_PERFORMANCE)
+        dest = self._to_guid(HIGH_PERFORMANCE)
+        dest_ptr = ct.pointer(dest)
+        rc = self._pp.PowerDuplicateScheme(None, ct.byref(src), ct.byref(dest_ptr))
+        self._list_cache = None
+        if rc == ERROR_SUCCESS:
+            log.info("created the High performance power plan (%s)", HIGH_PERFORMANCE)
+            return HIGH_PERFORMANCE
+        log.info("PowerDuplicateScheme to the standard GUID failed (error %s); trying a new GUID", rc)
+        new_ptr = ct.POINTER(self._GUID)()
+        rc = self._pp.PowerDuplicateScheme(None, ct.byref(src), ct.byref(new_ptr))
+        if rc != ERROR_SUCCESS or not new_ptr:
+            raise PowerPlanError(f"could not create the High performance plan (error {rc})")
+        try:
+            guid = self._from_guid(new_ptr.contents)
+        finally:
+            self._k32.LocalFree(new_ptr)
+        log.info("created a High performance power plan (%s)", guid)
+        return guid
 
     def overlay(self) -> str | None:
         if not self.supports_overlay:

@@ -87,7 +87,7 @@ KATANA_CAPS = capabilities_from_map(KATANA_15_B13V, can_write=True)
 
 def test_katana_caps_are_the_real_ones():
     assert KATANA_CAPS.curve_points == 7
-    assert KATANA_CAPS.max_fan_pct == 100
+    assert KATANA_CAPS.max_fan_pct == 130
 
 
 @pytest.mark.parametrize("preset", BUILTIN_PRESETS, ids=lambda p: p.key)
@@ -100,16 +100,16 @@ def test_presets_table():
     eco, normal, high, extreme = BUILTIN_PRESETS
     assert (eco.shift_mode, normal.shift_mode, high.shift_mode, extreme.shift_mode) == (
         ShiftMode.BALANCED, ShiftMode.BALANCED, ShiftMode.PERFORMANCE, ShiftMode.PERFORMANCE)
-    assert [p.cooler_boost for p in BUILTIN_PRESETS] == [False, False, False, True]
+    assert [p.cooler_boost for p in BUILTIN_PRESETS] == [False, False, False, False]
     assert [p.boost_mode for p in BUILTIN_PRESETS] == [0, 1, 2, 2]
-    assert [p.epp for p in BUILTIN_PRESETS] == [80, 50, 30, 10]
-    assert [(p.sched, p.short_sched) for p in BUILTIN_PRESETS] == [(4, 4), (4, 4), (5, 5), (5, 2)]
+    assert [p.epp for p in BUILTIN_PRESETS] == [80, 50, 30, 0]
+    assert [(p.sched, p.short_sched) for p in BUILTIN_PRESETS] == [(4, 4), (4, 4), (5, 5), (2, 2)]
     assert [(p.max_p, p.max_e) for p in BUILTIN_PRESETS] == [(30, 50), (50, 70), (100, 100), (100, 100)]
     assert all(p.max_e >= p.max_p for p in BUILTIN_PRESETS)   # never cap E-cores harder than P-cores
-    assert all(p.power_plan == BALANCED for p in BUILTIN_PRESETS)
+    assert [p.power_plan for p in BUILTIN_PRESETS] == [BALANCED] * 3 + [HIGH_PERFORMANCE]
     assert [p.overlay for p in BUILTIN_PRESETS] == [OVERLAY_BALANCED] * 3 + [OVERLAY_BEST_PERFORMANCE]
     assert extreme.curve.cpu == extreme.curve.gpu
-    assert "Cooler Boost: on" in extreme.details()
+    assert "Cooler Boost: off" in extreme.details()
 
 
 # ------------------------------------------------------------------------------------------ apply
@@ -133,7 +133,7 @@ def test_apply_each_preset_on_mock_stack(app, make_ui, key):
     assert v["PERFEPP"] == v["PERFEPP1"] == (p.epp, p.epp)
     assert v["SCHEDPOLICY"] == (p.sched,) * 2
     assert v["SHORTSCHEDPOLICY"] == (p.short_sched,) * 2
-    assert h.plans.active() == BALANCED
+    assert h.plans.active() == p.power_plan
     assert h.plans.overlay() == p.overlay
     assert c.settings["active_preset"] == key
     assert not res.skipped and not res.notes
@@ -169,9 +169,9 @@ def test_writes_off_applies_only_windows_parts(app, make_ui):
     settle(app, c)
     assert h.backend.write_log == []
     assert h.backend.get_state().shift_mode is before.shift_mode
-    assert h.plans.active() == BALANCED
+    assert h.plans.active() == HIGH_PERFORMANCE
     assert h.plans.overlay() == OVERLAY_BEST_PERFORMANCE
-    assert h.tuning.values["PERFEPP"] == (10, 10)
+    assert h.tuning.values["PERFEPP"] == (0, 0)
     assert any("hardware writes are off" in s for s in res.skipped)
     assert "Skipped" in res.summary
     assert errors == []          # no error toasts for the parts that were deliberately skipped
@@ -203,6 +203,54 @@ def test_missing_balanced_plan_skips_plan_step(app, make_ui):
     assert plans.active() == POWER_SAVER
     assert any("power plan" in s for s in res.skipped)
     assert h.tuning.values["PERFEPP"] == (50, 50)
+
+
+def test_extreme_uses_performance_plan_by_name_when_high_performance_missing(app, make_ui):
+    custom = "500c836a-cef1-4259-a369-720ff2dd62b5"
+    plans = MockPowerPlans(plans=(PowerPlan(BALANCED, "Balanced"), PowerPlan(custom, "Performance")),
+                           active=BALANCED, can_create=False)
+    h = make_ui(plans=plans)
+    res = apply_preset(h.controller, "extreme")
+    settle(app, h.controller)
+    assert plans.active() == custom
+    assert not any("power plan" in s for s in res.skipped)
+
+
+def test_extreme_creates_missing_high_performance_plan(app, make_ui):
+    plans = MockPowerPlans(plans=(PowerPlan(BALANCED, "Balanced"),
+                                  PowerPlan("500c836a-cef1-4259-a369-720ff2dd62b5", "Performance")),
+                           active=BALANCED)
+    h = make_ui(plans=plans)
+    res = apply_preset(h.controller, "extreme")
+    settle(app, h.controller)
+    assert plans.create_calls == 1
+    assert plans.active() == HIGH_PERFORMANCE
+    assert any(p.guid == HIGH_PERFORMANCE for p in h.controller.power_plans)
+    assert "power plan (High performance plan created)" in res.applied
+    apply_preset(h.controller, "extreme")          # second time: already there, not created again
+    settle(app, h.controller)
+    assert plans.create_calls == 1
+
+
+def test_extreme_reuses_high_performance_copy_with_other_guid(app, make_ui):
+    copy = "11111111-2222-3333-4444-555555555555"
+    plans = MockPowerPlans(plans=(PowerPlan(BALANCED, "Balanced"), PowerPlan(copy, "High performance")),
+                           active=BALANCED)
+    h = make_ui(plans=plans)
+    apply_preset(h.controller, "extreme")
+    settle(app, h.controller)
+    assert plans.create_calls == 0
+    assert plans.active() == copy
+
+
+def test_extreme_prefers_builtin_high_performance_plan(app, make_ui):
+    plans = MockPowerPlans(plans=(PowerPlan(BALANCED, "Balanced"), PowerPlan(HIGH_PERFORMANCE, "High performance"),
+                                  PowerPlan("500c836a-cef1-4259-a369-720ff2dd62b5", "Performance")),
+                           active=BALANCED)
+    h = make_ui(plans=plans)
+    apply_preset(h.controller, "extreme")
+    settle(app, h.controller)
+    assert plans.active() == HIGH_PERFORMANCE
 
 
 def test_unknown_preset_raises(app, make_ui):

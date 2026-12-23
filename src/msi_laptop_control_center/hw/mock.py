@@ -245,7 +245,8 @@ class MockBackend(Backend):
         for i, (th, pts) in enumerate(((_CPU, curve.cpu), (_GPU, curve.gpu))):
             power = th.idle_w + self._load[i] * max(0.0, caps[i] - th.idle_w)
             self._power[i] = power
-            target = max_pct if s.cooler_boost else float(_step_speed(pts, self._temp[i]))
+            # Cooler Boost = full speed (100 % duty); curve points may go higher (up to max_pct).
+            target = min(100.0, max_pct) if s.cooler_boost else min(max_pct, float(_step_speed(pts, self._temp[i])))
             step = _DUTY_RAMP_PCT_S * dt
             self._duty[i] += max(-step, min(step, target - self._duty[i]))
             frac = min(1.0, self._duty[i] / 100.0)

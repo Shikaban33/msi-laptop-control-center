@@ -72,7 +72,7 @@ def test_maps_are_consistent():
 
 def test_capabilities_from_map():
     caps = capabilities_from_map(KATANA_15_B13V, can_write=False)
-    assert caps.curve_points == 7 and caps.max_fan_pct == 100
+    assert caps.curve_points == 7 and caps.max_fan_pct == 130
     assert set(caps.shift_modes) == set(ShiftMode)
     assert FanMode.BASIC not in caps.fan_modes
     assert caps.has_cooler_boost and caps.has_battery_threshold

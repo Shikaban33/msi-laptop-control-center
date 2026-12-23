@@ -745,22 +745,22 @@ def _rollback_shift(t: EcTransport, before: dict[int, int], sb_addr: int | None,
 def _normalise_ec_points(points: tuple[FanCurvePoint, ...], max_pct: int) -> tuple[FanCurvePoint, ...]:
     """Interpret raw EC curve speeds like ec_map does for the factory table.
 
-    Speeds above `max_pct` mean "full speed" (the factory table stores 113 / 150). A point right after
-    such a full-speed point that reads lower (factory: 85 % at the last point) is treated as full speed
-    too -- but only if it is itself at least the high-temperature floor, so a genuinely low speed at
-    a high temperature is still refused by the validator.
+    Speeds above 100 mean "full speed" (the factory table stores 113 / 150); they are capped at
+    `max_pct`. A point right after such a full-speed point that reads lower (factory: 85 % at the last
+    point) is treated as that full speed too -- but only if it is itself at least the high-temperature
+    floor, so a genuinely low speed at a high temperature is still refused by the validator.
     """
     floor = min(safety.HIGH_TEMP_MIN_PCT, max_pct)
     out: list[FanCurvePoint] = []
-    prev_full = False
+    full: int | None = None
     for p in points:
         s = p.speed_pct
-        if s > max_pct:
-            s, prev_full = max_pct, True
-        elif prev_full and floor <= s < max_pct:
-            s = max_pct
+        if s > 100:
+            s = full = min(s, max_pct)
+        elif full is not None and floor <= s < full:
+            s = full
         else:
-            prev_full = False
+            full = None
         out.append(FanCurvePoint(p.temp_c, s))
     return tuple(out)
 

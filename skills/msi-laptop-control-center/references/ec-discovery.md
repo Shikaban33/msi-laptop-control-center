@@ -257,8 +257,10 @@ Creator M16 B13VF and Katana 15 B12VEK/B12VFK/B12VGK.
 Notes:
 - The firmware stores values above 100 % (113, 150) at point 5 and 85 % at point 6. The reference
   map's `KATANA_FACTORY_CURVE` shows both as **100** (">100 appears to mean full speed; point 6 looks
-  unused") so the factory curve itself passes the safety validator, and `max_fan_pct = 100` means
-  the app never writes more than 100. msi-ec issue reports say writing >100 reads back 150 but is not faster.
+  unused") so the factory curve itself passes the safety validator. Measured on 1585EMS1.111: a
+  written 150 % is kept and IS faster than 100 % (about 7500 rpm CPU / 6000 rpm GPU, too loud), so
+  `max_fan_pct = 130` and the Extreme preset writes 130 % at its last point. (msi-ec reports that
+  >100 is not faster do not hold for this firmware.)
 - The **hysteresis bytes are step sizes in C, not absolute temperatures**. An earlier version wrote
   `threshold - 3` there (e.g. 47 C); the fans then never slowed down. The reference backend now never
   writes them; it only backs them up and restores them with the curve.

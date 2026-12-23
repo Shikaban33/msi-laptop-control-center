@@ -225,7 +225,7 @@ KATANA_15_B13V = EcMap(
     webcam=BitReg(0x2E, 1),                  # [MSIEC] webcam.address, bit 1 (block reg 0x2F unused)
     fn_win_swap=BitReg(0xE8, 4, invert=True),  # [MSIEC] fn_win_swap invert=true (semantics UNVERIFIED)
     charge_control_addr=0xD7,                # [MSIEC], [YAMDCC] ChargeLimitConf 215, 128..228
-    max_fan_pct=100,                         # [YAMDCC] MaxSpeed 100; [I848] >100 reads back 150, no faster
+    max_fan_pct=130,                         # >100 is faster on .111 (150 % ~7500 rpm: too loud)
     factory_curve=KATANA_FACTORY_CURVE,
     unverified=(
         "cpu.curve", "gpu.curve", "fn_win_swap.semantics",
