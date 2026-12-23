@@ -1,5 +1,14 @@
 """MSI Laptop Control Center: performance modes, fans, battery and telemetry for MSI laptops."""
-__version__ = "0.1.0"
+try:  # the exe can't run git: tools/build.py bakes the version in
+    from ._build_version import VERSION as __version__
+except ImportError:
+    from pathlib import Path
+
+    from versioning import current
+
+    # From git tags vX.Y.Z (project-packages/versioning): "1.1.0" on a tagged commit,
+    # "1.1.0-dev.N" after it, "0.0.0" without git
+    __version__ = current(Path(__file__).resolve().parent.parent.parent)
 
 
 def main() -> int:

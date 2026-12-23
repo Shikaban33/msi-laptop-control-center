@@ -59,6 +59,8 @@ PY_EXCLUDES = [
     "ssl", "_ssl", "_hashlib",
     # pywin32 GUI/debug parts (only win32com/pythoncom/win32api are used by the WMI transport).
     "win32ui", "pythonwin", "win32trace", "win32uiole", "dde",
+    # The exe reads its version from _build_version.py (tools/build.py); it never runs git.
+    "versioning",
 ]
 
 a = Analysis(
@@ -68,7 +70,7 @@ a = Analysis(
     datas=[],
     hiddenimports=[
         # Lazily imported (inside functions); listed so the build never depends on scan details.
-        "msi_laptop_control_center.app",
+        "msi_laptop_control_center.app", "msi_laptop_control_center._build_version",
         "msi_laptop_control_center.hw.msi_wmi", "msi_laptop_control_center.hw.mock", "msi_laptop_control_center.hw.null",
         "msi_laptop_control_center.ui.pages.dashboard", "msi_laptop_control_center.ui.pages.performance",
         "msi_laptop_control_center.ui.pages.fans", "msi_laptop_control_center.ui.pages.battery",

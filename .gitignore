@@ -53,3 +53,5 @@ ec-dump*.txt
 /*.spec
 *.prof
 .claude/
+# Written by tools/build.py for the exe only (make run asks git)
+src/msi_laptop_control_center/_build_version.py

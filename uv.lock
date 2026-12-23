@@ -43,12 +43,13 @@ wheels = [
 
 [[package]]
 name = "msi-laptop-control-center"
-version = "0.1.0"
+version = "0.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "psutil" },
     { name = "pyside6-essentials" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "versioning" },
 ]
 
 [package.dev-dependencies]
@@ -63,6 +64,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pyside6-essentials", specifier = ">=6.12.1" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
+    { name = "versioning", url = "https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
@@ -279,4 +281,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bf/0f/bc297bc07a0bd424ea5e098c348536b8c9b40dba7afc3edca3780840894a/shiboken6-6.12.1-cp310-abi3-manylinux_2_39_aarch64.whl", hash = "sha256:dfaa78c84515c0ca6c960092e0482e92792073020afaa986e6ac5d4e35fb4cab", size = 293860, upload-time = "2026-12-01T07:45:11.027Z" },
     { url = "https://files.pythonhosted.org/packages/d7/6e/afda9ab9c5a148af65ac154815b1a857407e35c3b9a629bf08bceb308ff2/shiboken6-6.12.1-cp310-abi3-win_amd64.whl", hash = "sha256:2f1946526681a6b18c5cb9bc3dd40c30d1eb1e074d5ae092ab05ecdd9b50b8ff", size = 1284082, upload-time = "2026-12-01T07:45:13.553Z" },
     { url = "https://files.pythonhosted.org/packages/38/a2/99252fc9148b24e223a6ae62ed7ff0f08a89d92e96ffec43635c47d87775/shiboken6-6.12.1-cp310-abi3-win_arm64.whl", hash = "sha256:91d3cc78364fb9c0c493d1d1bf5ea7815d74ddeac7241f714538006c9ff911d0", size = 1857319, upload-time = "2026-12-01T07:45:16.232Z" },
+]
+
+[[package]]
+name = "versioning"
+version = "0.1.1"
+source = { url = "https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl" }
+wheels = [
+    { url = "https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl", hash = "sha256:aa058ac745f3da9a268b554607a28a91613b8abef3f9d304ab20622808746240" },
 ]

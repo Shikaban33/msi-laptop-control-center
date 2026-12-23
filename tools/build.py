@@ -1,9 +1,11 @@
 """`make build`: versioned PyInstaller build that never deletes earlier builds.
 
-Each run writes a new folder ``dist/MSILaptopControlCenter-<version>-b<N>/`` where <version> is
-``msi_laptop_control_center.__version__`` (must match pyproject.toml) and <N> is one more than the
-highest build number already in dist/ for that version. Earlier build folders are left untouched.
-The exe gets Windows file-version info <version>.<N>, and BUILD_INFO.txt records what was built.
+Each run writes a new folder ``dist/MSILaptopControlCenter-<version>-b<N>/`` where <version> comes
+from git tags vX.Y.Z (the versioning package: "1.1.0" on a tagged commit, "1.1.0-dev.N" after it) and
+<N> is one more than the highest build number already in dist/ for that version. Earlier build folders
+are left untouched. The version is baked into the exe (_build_version.py, removed again after the
+build), the exe gets Windows file-version info X.Y.Z.<N>, and BUILD_INFO.txt records what was built.
+To release: tag vX.Y.Z on the commit, `make build`, then `make release`.
 
     uv run python tools/build.py            # what `make build` runs
 """
@@ -14,27 +16,29 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+from versioning import current, write_version_file
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 APP = "MSILaptopControlCenter"
 SPEC = ROOT / "packaging" / "msi_laptop_control_center.spec"
+# The version baked into the exe, which can't ask git (see src/msi_laptop_control_center/__init__.py)
+BUILD_VERSION = ROOT / "src" / "msi_laptop_control_center" / "_build_version.py"
 
 
 def app_version() -> str:
-    text = (ROOT / "src" / "msi_laptop_control_center" / "__init__.py").read_text(encoding="utf-8")
-    m = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    if not m:
-        sys.exit("build: __version__ not found in src/msi_laptop_control_center/__init__.py")
-    version = m.group(1)
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    if project != version:
-        sys.exit(f"build: version mismatch: __init__.py has {version}, pyproject.toml has {project}")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        sys.exit(f"build: version {version!r} must look like MAJOR.MINOR.PATCH")
+    """The version from git tags vX.Y.Z (the versioning package)."""
+    version = current(ROOT)
+    if not re.fullmatch(r"\d+\.\d+\.\d+(-dev\.\d+)?", version):
+        sys.exit(f"build: version {version!r} is not X.Y.Z or X.Y.Z-dev.N")
     return version
+
+
+def file_version(version: str, build: int) -> str:
+    """Windows file version (four numbers): X.Y.Z.<build> ("-dev.N" has no place in it)."""
+    return ".".join(version.split("-")[0].split(".") + [str(build)])
 
 
 def next_build_number(version: str) -> int:
@@ -47,8 +51,8 @@ def git_commit() -> str:
     try:
         out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True,
                              timeout=10)
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True,
-                               timeout=10)
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
+                               capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     if out.returncode != 0:
@@ -64,10 +68,14 @@ def main() -> int:
     if target.exists():   # cannot happen (number is new), but never overwrite a build
         sys.exit(f"build: {target} already exists")
     print(f"build: {name}")
-    env = dict(os.environ, MSILCC_BUILD_NAME=name, MSILCC_FILE_VERSION=f"{version}.{build}")
+    env = dict(os.environ, MSILCC_BUILD_NAME=name, MSILCC_FILE_VERSION=file_version(version, build))
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", str(DIST),
            "--workpath", str(ROOT / "build"), str(SPEC)]
-    code = subprocess.call(cmd, cwd=ROOT, env=env)
+    write_version_file(BUILD_VERSION, version)
+    try:
+        code = subprocess.call(cmd, cwd=ROOT, env=env)
+    finally:
+        BUILD_VERSION.unlink(missing_ok=True)   # `make run` asks git again
     if code != 0:
         return code
     exe = target / f"{APP}.exe"

@@ -199,7 +199,7 @@ make run-mock    # simulated laptop: safe, try the UI first (never elevates)
 make run         # real MSI backend; relaunches itself elevated (UAC prompt)
 make run-admin   # real MSI backend elevated, with a console window showing the log
 make build       # NEW folder each time: dist\MSILaptopControlCenter-<version>-b<N>\MSILaptopControlCenter.exe
-                 # (always runs as administrator; earlier builds are kept; version from __init__.py/pyproject.toml)
+                 # (always runs as administrator; earlier builds are kept; version from git tags vX.Y.Z)
 ```
 
 Command line (`uv run python -m msi_laptop_control_center --help`):
@@ -226,8 +226,10 @@ Other targets: `make test`, `make lint`, `make fmt`, `make check` (lint + compil
 `make build` (PyInstaller, `packaging/msi_laptop_control_center.spec`, ~58 MB onedir),
 `make profile-startup`, `make clean` (temporary files and caches only; builds in `dist\` are kept),
 `make clean-builds` (also deletes every build). Each build's exe carries file version `<version>.<N>`
-and its folder has a `BUILD_INFO.txt` (date, git commit). To release a new version, change `version` in
-`pyproject.toml` and `__version__` in `src/msi_laptop_control_center/__init__.py` (the build checks they match).
+and its folder has a `BUILD_INFO.txt` (date, git commit). The version comes from git tags `vX.Y.Z` (the
+`versioning` package from project-packages): `1.1.0` on a tagged commit, `1.1.0-dev.N` after it
+(`make version` shows it). To release: commit, `git tag vX.Y.Z`, `make build`, then `make release` (zips
+the newest build of that version and publishes the GitHub release; it pushes the tag itself).
 If "Start with Windows" is on, turn it off and on again from the new build so it starts that build.
 
 ## First real run checklist
